@@ -72,6 +72,22 @@ void aligned_free(void* p);
 // Peak resident memory of this process, in bytes.
 double peak_rss_bytes();
 
+// What this process holds right now. rss includes mapped file pages (the model in mmap
+// mode); private_bytes is memory the process allocated itself (heap, KV cache, scratch).
+// page_faults counts all faults so far (on Linux minor + major; major_faults alone hit disk).
+struct ProcMem {
+    double rss = 0, peak_rss = 0, private_bytes = 0;
+    uint64_t page_faults = 0, major_faults = 0;
+};
+ProcMem proc_mem();
+
+// Ask the OS to run this process (and the calling thread) at full speed. Windows 11 may
+// treat a process without a foreground window as background work (EcoQoS): its threads go
+// to efficiency cores at low clocks. Measured on a Core 7 240H: decode 4.2 tok/s throttled,
+// 22 tok/s not. Returns false if the OS refused or has no such control (other OSes: no-op).
+bool prefer_performance_process();
+bool prefer_performance_thread();
+
 // Dynamic libraries (GPU drivers are loaded at runtime, so a machine without them still runs).
 // Returns nullptr if none of the names load.
 void* dl_open(const char* const* names, int n);

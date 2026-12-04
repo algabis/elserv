@@ -62,6 +62,30 @@ Needs Visual Studio 2022 or newer with the C++ tools (no CMake required).
 
 The test suite runs under Git Bash: `PYTHON=path/to/python bash tests/minicpm5/run_tests.sh build/elserv.exe`.
 
+On Windows, elserv opts out of power throttling at startup. Without that, Windows 11 can run a
+process with no foreground window as background work, on the efficiency cores at low clocks:
+decode measured 4.2 tok/s throttled and 22 tok/s not, on the same build at the same moment.
+
+## Diagnostics
+
+Every component reports to one place (`src/core/diag.h`), so a new measurement is one line:
+`ELSERV_TIMED("op.name", bytes)` around a scope, `diag::gauge(...)` for a number, and
+`diag::log("component", ...)` for an event.
+
+```console
+$ elserv -m model.mc5 -f prompt.txt --stats        # per-op table for prefill and decode
+$ elserv ... --diag-json run.json                  # the same as JSON (tools/bench keeps it per run)
+$ elserv ... --trace trace.json                    # timeline: open in ui.perfetto.dev
+$ ELSERV_LOG=load,plan,store,mem elserv ...        # component logs (or --log all)
+```
+
+For prefill and decode separately, the report gives per op: calls, ms/token, bytes read per
+token and the GB/s achieved, so each op can be compared with the memory bandwidth `elserv probe`
+measured. It also gives the thread pool's straggler wait (time spent waiting for the slowest
+thread), the expert store's hit, miss and I/O figures, router lookahead recall, and memory
+snapshots (RSS, private bytes, page faults; VRAM once a GPU backend registers a reader). The
+timers cost two clock reads per op, under 0.1% of a decode step.
+
 ## Roadmap
 
 1. **Runtime CPU dispatch:** kernels chosen at startup (AVX2, AVX-VNNI, AVX-512, NEON) instead of at compile time.
@@ -84,7 +108,8 @@ The test suite runs under Git Bash: `PYTHON=path/to/python bash tests/minicpm5/r
 ## Layout
 
 ```
-src/core/                shared engine: kernels, thread pool, expert store, tokenizer, sampler
+src/core/                shared engine: kernels, thread pool, expert store, tokenizer, sampler,
+                         probe and plan (onboarding), diag (diagnostics)
 src/models/<name>/       one adapter per model: config checks, weight binding, forward pass
 src/main.cpp             CLI
 tools/<name>/            converter and reference generators for that model

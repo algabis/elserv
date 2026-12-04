@@ -28,7 +28,7 @@ exit /b 1
 cd /d "%~dp0"
 if not exist build mkdir build
 set FLAGS=/nologo /O2 /Oi /std:c++17 /EHsc /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX %ISA% /Isrc\core /Isrc\models\%MODEL%
-set CORE=src\core\kernels.cpp src\core\experts.cpp src\core\tokenizer.cpp src\core\platform.cpp src\core\probe.cpp src\core\plan.cpp
+set CORE=src\core\kernels.cpp src\core\experts.cpp src\core\tokenizer.cpp src\core\platform.cpp src\core\probe.cpp src\core\plan.cpp src\core\diag.cpp
 
 cl %FLAGS% %CORE% src\models\%MODEL%\*.cpp src\main.cpp /Fobuild\ /Febuild\elserv.exe /link psapi.lib || exit /b 1
 cl %FLAGS% tests\test_kernels.cpp src\core\kernels.cpp /Fobuild\ /Febuild\test_kernels.exe || exit /b 1

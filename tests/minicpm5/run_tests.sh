@@ -42,8 +42,9 @@ echo "   (informational: quantized engine vs the full-precision model)"
 "$PY" tests/minicpm5/compare.py "$G" "$W/g.bin" --label "q4_0 vs fp32 model" --max-rel 99 --min-top1 0 || true
 
 echo "== kernels and tokenizer"
-check "$(dirname "$BIN")/test_kernels"
-check "$PY" tests/tokenizer_parity.py "$(dirname "$BIN")/test_tokenizer"
+EXT=""; case "$BIN" in *.exe) EXT=".exe" ;; esac  # Windows build
+check "$(dirname "$BIN")/test_kernels$EXT"
+check "$PY" tests/tokenizer_parity.py "$(dirname "$BIN")/test_tokenizer$EXT"
 
 echo "== determinism: memory budget, mode, threads, prefetch must not change one bit"
 run -m "$W/q4.mc5" --tokens "$TOK" --decode --dump-logits "$W/ref.bin" -t 1

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <numeric>
 #include "common.h"
+#include "diag.h"
 
 namespace elserv {
 
@@ -22,8 +23,38 @@ Model::Model(const std::string& path, const Options& opt) : opt_(opt), path_(pat
     const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
     td_ = opt_.threads > 0 ? opt_.threads : hw;
     tp_ = opt_.threads_prefill > 0 ? opt_.threads_prefill : td_;
-    pool_.reset(new ThreadPool(std::max({td_, tp_, opt_.threads > 0 || opt_.threads_prefill > 0 ? 1 : hw})));
+    pool_.reset(new ThreadPool(std::max(td_, tp_)));
+    diag::log("load", "thread pool %d (decode %d, prefill %d)", pool_->size(), td_, tp_);
     load(path);
+    diag::snapshot("after load");
+}
+
+void Model::publish_diag() const {
+    const ExpertStats& s = store_->stats;
+    const double req = std::max<double>(1, (double)s.requests);
+    diag::note("model", "MiniCPM5-MoE");
+    diag::note("experts.store", store_->name());
+    diag::note("weights", std::string("trunk ") + dtype_name(L_[0].q.t) + ", experts " + dtype_name(expert_t_) +
+                              ", head " + dtype_name(head_.t));
+    diag::note("kernels", kernel_isa());
+    diag::gauge("experts.requests", (double)s.requests);
+    diag::gauge("experts.hit_rate", s.hits / req);
+    diag::gauge("experts.prefetch_hit_rate", s.prefetch_hits / req);
+    diag::gauge("experts.late_rate", s.late / req);
+    diag::gauge("experts.miss_rate", s.misses / req);
+    diag::gauge("experts.bytes_read", (double)s.bytes_read);
+    diag::gauge("experts.io_wait_s", s.wait_s);
+    diag::gauge("experts.prefetch_loads", (double)s.prefetch_loads);
+    diag::gauge("experts.wasted_prefetch", (double)s.wasted_prefetch);
+    diag::gauge("experts.resident_bytes", store_->resident_bytes());
+    if (rs_.predicted) diag::gauge("lookahead.recall", (double)rs_.predicted_correct / rs_.predicted);
+    diag::gauge("lookahead.layers_throttled", (double)rs_.prefetch_skipped);
+    diag::gauge("memory.kv_bytes", kv_bytes_);
+    diag::gauge("memory.scratch_bytes", scratch_bytes_);
+    diag::gauge("memory.resident_trunk_bytes", resident_trunk_);
+    diag::gauge("threads.decode", td_);
+    diag::gauge("threads.prefill", tp_);
+    diag::gauge("ctx", opt_.ctx);
 }
 
 void Model::set_threads(int decode, int prefill) {
@@ -112,7 +143,10 @@ const float* Model::bind_f32(const Json& dir, const std::string& name, int n) {
 
 void Model::load(const std::string& path) {
     if (!file_.open(path)) die("cannot open model file %s", path.c_str());
-    Json H = read_header(file_, path);
+    Json H = [&] {
+        ELSERV_TIMED("load.header", 0);
+        return read_header(file_, path);
+    }();
     const Json& c = H["config"];
     if (c["arch"].str() != "minicpm5_moe") die("unsupported arch %s", c["arch"].str().c_str());
 
@@ -152,11 +186,16 @@ void Model::load(const std::string& path) {
     std::string mode = opt_.mode;
     if (mode == "auto") mode = (opt_.mem_budget <= 0 || file_bytes + kv < opt_.mem_budget * 0.9) ? "mmap" : "stream";
     mmap_mode_ = mode == "mmap";
+    diag::log("load", "mode %s (asked %s): file %s, KV %s (ctx %d), budget %s", mode.c_str(), opt_.mode.c_str(),
+              human_bytes(file_bytes).c_str(), human_bytes(kv).c_str(), opt_.ctx,
+              opt_.mem_budget > 0 ? human_bytes(opt_.mem_budget).c_str() : "none");
     if (mmap_mode_) {
+        ELSERV_TIMED("load.map", 0);
         map_ = mapping_.map(path);
     }
 
     const Json& dir = H["tensors"];
+    const double t_bind = now_s();
     embed_ = bind(dir, "model.embed_tokens.weight", g.vocab, Hd, mmap_mode_);  // stream: rows read on demand
     L_.resize(g.layers);
     int mi = 0;
@@ -189,6 +228,11 @@ void Model::load(const std::string& path) {
     final_norm_ = bind_f32(dir, "model.norm.weight", Hd);
     head_ = dir.has("lm_head.weight") ? bind(dir, "lm_head.weight", g.vocab, Hd, true) : embed_;
     if (!dir.has("lm_head.weight") && !mmap_mode_) die("tied embeddings need --mode mmap");
+    diag::counter("load.bind").calls[diag::phase()]++;
+    diag::counter("load.bind").seconds[diag::phase()] += now_s() - t_bind;
+    diag::counter("load.bind").bytes[diag::phase()] += resident_trunk_;
+    diag::log("load", "tensors bound in %.3f s (%s read into RAM)", now_s() - t_bind, human_bytes(resident_trunk_).c_str());
+    const double t_alloc = now_s();
 
     // KV cache and scratch.
     const size_t kvn = (size_t)g.layers * g.kv_heads * opt_.ctx * D;
@@ -217,6 +261,8 @@ void Model::load(const std::string& path) {
                             gbuf_.size() + eh_.size() + ey_.size() + scores_.size()) +
                      40.0 * (xq_.size() + aq_.size() + gq_.size() + ehq_.size());
 
+    diag::log("load", "KV cache and scratch allocated in %.3f s (KV %s, scratch %s)", now_s() - t_alloc,
+              human_bytes(kv_bytes_).c_str(), human_bytes(scratch_bytes_).c_str());
     const int nkeys = n_moe * g.n_experts;
     if (mmap_mode_) {
         auto* ms = new MmapStore(map_, expert_off_, expert_stride_, expert_bytes_, nkeys, opt_.prefetch_depth > 0);
@@ -342,13 +388,21 @@ void Model::attention(int l, int T, int pos) {
     const int Hd = g.hidden, D = g.head_dim, nh = g.heads, kvh = g.kv_heads, half = D / 2;
     const int qgw = 2 * nh * D, kvw = kvh * D;
 
-    pool_->run(T, [&](int t, int) {
-        rmsnorm(h_.data() + (size_t)t * Hd, y.in_norm, xn_.data() + (size_t)t * Hd, Hd, g.eps);
-        if (dtype_quantized(y.q.t)) quantize_q8a(xn_.data() + (size_t)t * Hd, xq_.data() + (size_t)t * (Hd / QK), Hd);
-    });
-    matmul(y.q, T, xn_.data(), xq_.data(), qg_.data(), qgw);
-    matmul(y.k, T, xn_.data(), xq_.data(), kb_.data(), kvw);
-    matmul(y.v, T, xn_.data(), xq_.data(), vb_.data(), kvw);
+    {
+        ELSERV_TIMED("op.attn.norm", 0);
+        pool_->run(T, [&](int t, int) {
+            rmsnorm(h_.data() + (size_t)t * Hd, y.in_norm, xn_.data() + (size_t)t * Hd, Hd, g.eps);
+            if (dtype_quantized(y.q.t)) quantize_q8a(xn_.data() + (size_t)t * Hd, xq_.data() + (size_t)t * (Hd / QK), Hd);
+        });
+    }
+    {
+        ELSERV_TIMED("op.attn.qkv", y.q.bytes() + y.k.bytes() + y.v.bytes());
+        matmul(y.q, T, xn_.data(), xq_.data(), qg_.data(), qgw);
+        matmul(y.k, T, xn_.data(), xq_.data(), kb_.data(), kvw);
+        matmul(y.v, T, xn_.data(), xq_.data(), vb_.data(), kvw);
+    }
+    {
+    ELSERV_TIMED("op.attn.rope_kv", 0);
 
     // RoPE (rotate_half convention) on q and k, then append k, v to the cache.
     for (int t = 0; t < T; t++) {
@@ -383,8 +437,13 @@ void Model::attention(int l, int T, int pos) {
         }
     }
 
+    }
     const float scale = 1.0f / std::sqrt((float)D);
     const int grp = nh / kvh;
+    // Bytes: each token's heads read the K and V of every earlier position once per KV head
+    // group (the other heads of a group hit the cache).
+    {
+    ELSERV_TIMED("op.attn.core", (double)T * kvh * (pos + (T + 1) / 2.0) * D * 2 * (opt_.kv_f32 ? 4 : 2));
     pool_->run(T * nh, [&](int task, int tid) {
         const int t = task / nh, h = task % nh, kh = h / grp;
         const int n = pos + t + 1;
@@ -414,8 +473,12 @@ void Model::attention(int l, int T, int pos) {
             quantize_q8a(out, aq_.data() + ((size_t)t * nh * D + (size_t)h * D) / QK, D);
         }
     });
-    matmul(y.o, T, att_.data(), aq_.data(), tmp_.data(), Hd);
-    for (size_t i = 0; i < (size_t)T * Hd; i++) h_[i] += tmp_[i];
+    }
+    {
+        ELSERV_TIMED("op.attn.out", y.o.bytes());
+        matmul(y.o, T, att_.data(), aq_.data(), tmp_.data(), Hd);
+        for (size_t i = 0; i < (size_t)T * Hd; i++) h_[i] += tmp_[i];
+    }
 }
 
 // ------------------------------------------------------------------ routing
@@ -470,6 +533,7 @@ void Model::route(int l, const float* logit, int* idx, float* w) {
 // layer l+d's router to the current hidden state predicts most of its experts. Loads are
 // issued now and overlap this layer's compute. A wrong guess costs bandwidth, never accuracy.
 void Model::predict_and_prefetch(int l) {
+    ELSERV_TIMED("op.moe.lookahead", 0);
     const Config& g = cfg_;
     const int E = g.n_experts, Hd = g.hidden;
     const int want = std::min(E, g.topk + opt_.prefetch_extra);
@@ -506,13 +570,19 @@ void Model::moe(int l, int T) {
     const bool q = dtype_quantized(expert_t_);
 
     // 1. router logits in fp32 (exactly as the reference: no autocast)
-    const int ech = 32, etasks = (E + ech - 1) / ech;
-    pool_->run(T * etasks, [&](int task, int) {
-        const int t = task / etasks, e0 = (task % etasks) * ech, e1 = std::min(E, e0 + ech);
-        for (int e = e0; e < e1; e++)
-            rlog_[(size_t)t * E + e] = dot_f32(y.router + (size_t)e * Hd, xn_.data() + (size_t)t * Hd, Hd);
-    });
-    for (int t = 0; t < T; t++) route(l, &rlog_[(size_t)t * E], &ridx_[(size_t)t * K], &rw_[(size_t)t * K]);
+    {
+        ELSERV_TIMED("op.moe.router", (double)E * Hd * 4);
+        const int ech = 32, etasks = (E + ech - 1) / ech;
+        pool_->run(T * etasks, [&](int task, int) {
+            const int t = task / etasks, e0 = (task % etasks) * ech, e1 = std::min(E, e0 + ech);
+            for (int e = e0; e < e1; e++)
+                rlog_[(size_t)t * E + e] = dot_f32(y.router + (size_t)e * Hd, xn_.data() + (size_t)t * Hd, Hd);
+        });
+    }
+    {
+        ELSERV_TIMED("op.moe.route", 0);
+        for (int t = 0; t < T; t++) route(l, &rlog_[(size_t)t * E], &ridx_[(size_t)t * K], &rw_[(size_t)t * K]);
+    }
     if (trace_ && T == 1) {  // record: uint16 moe layer, then K uint16 experts
         uint16_t rec[1 + 64];
         rec[0] = (uint16_t)y.moe_idx;
@@ -559,18 +629,26 @@ void Model::moe(int l, int T) {
         return k;
     };
     std::vector<int> cur = keys_of(0);
-    store_->request(cur.data(), (int)cur.size());
     std::vector<const uint8_t*> blk(E, nullptr);
+    {
+        ELSERV_TIMED("op.moe.fetch", 0);  // stream mode: waiting for expert reads lands here
+        store_->request(cur.data(), (int)cur.size());
+    }
     for (int g0 = 0; g0 < (int)U.size(); g0 += G) {
         const int g1 = std::min((int)U.size(), g0 + G);
-        for (int i = g0; i < g1; i++) blk[U[i]] = store_->acquire(y.moe_idx * E + U[i]);
-        if (g1 < (int)U.size()) {
-            std::vector<int> nxt = keys_of(g1);
-            store_->request(nxt.data(), (int)nxt.size());
+        {
+            ELSERV_TIMED("op.moe.fetch", 0);
+            for (int i = g0; i < g1; i++) blk[U[i]] = store_->acquire(y.moe_idx * E + U[i]);
+            if (g1 < (int)U.size()) {
+                std::vector<int> nxt = keys_of(g1);
+                store_->request(nxt.data(), (int)nxt.size());
+            }
         }
         // phase 1: h = silu(gate x) * (up x), tasks over (expert, row chunk)
         const int rch = std::max(8, MI / 4);
         const int per_e = (MI + rch - 1) / rch;
+        {
+        ELSERV_TIMED("op.moe.gate_up", (double)(g1 - g0) * expert_gu_bytes_);
         pool_->run((g1 - g0) * per_e, [&](int task, int) {
             const int e = U[g0 + task / per_e];
             const int r0 = (task % per_e) * rch, r1 = std::min(MI, r0 + rch);
@@ -592,14 +670,19 @@ void Model::moe(int l, int T) {
                 }
             }
         });
+        }
         const int a0 = first[U[g0]], a1 = first[U[g1 - 1] + 1];
-        if (q)
+        if (q) {
+            ELSERV_TIMED("op.moe.act_quant", 0);
             pool_->run(a1 - a0, [&](int i, int) {
                 quantize_q8a(&eh_[(size_t)(a0 + i) * MI], &ehq_[(size_t)(a0 + i) * (MI / QK)], MI);
             });
+        }
         // phase 2: y = down h, tasks over (expert, row chunk of hidden)
         const int dch = std::max(16, Hd / 8);
         const int per_d = (Hd + dch - 1) / dch;
+        {
+        ELSERV_TIMED("op.moe.down", (double)(g1 - g0) * (expert_bytes_ - expert_gu_bytes_));
         pool_->run((g1 - g0) * per_d, [&](int task, int) {
             const int e = U[g0 + task / per_d];
             const int r0 = (task % per_d) * dch, r1 = std::min(Hd, r0 + dch);
@@ -612,10 +695,13 @@ void Model::moe(int l, int T) {
                         vec_dot(expert_t_, dr, &eh_[(size_t)a * MI], &ehq_[(size_t)a * (MI / QK)], MI);
             }
         });
+        }
         for (int i = g0; i < g1; i++) store_->release(y.moe_idx * E + U[i]);
     }
 
     // 4. combine in ascending expert order (matches the reference's accumulation order)
+    {
+    ELSERV_TIMED("op.moe.combine", 0);
     pool_->run(T, [&](int t, int) {
         float* o = mlp_out_.data() + (size_t)t * Hd;
         memset(o, 0, Hd * 4);
@@ -625,7 +711,9 @@ void Model::moe(int l, int T) {
             for (int i = 0; i < Hd; i++) o[i] += yv[i] * w;
         }
     });
+    }
     // shared expert on the same normalised input, added after the routed sum
+    ELSERV_TIMED("op.moe.shared", y.sh_gate.bytes() + y.sh_up.bytes() + y.sh_down.bytes());
     dense_mlp(y.sh_gate, y.sh_up, y.sh_down, T, mlp_out_.data(), true);
 }
 
@@ -639,7 +727,15 @@ void Model::forward(const int* tokens, int n, int pos, float* logits, bool all_l
     for (int c0 = 0; c0 < n; c0 += Tmax_) {
         const int T = std::min(Tmax_, n - c0);
         pool_->set_active(T > 1 ? tp_ : td_);
-        for (int t = 0; t < T; t++) embed(tokens[c0 + t], h_.data() + (size_t)t * Hd);
+        diag::set_phase(T > 1 ? diag::PREFILL : diag::DECODE);
+        diag::add_tokens(diag::phase(), (uint64_t)T);
+        if (T > 1) diag::log("model", "prefill chunk %d..%d of %d at position %d (%d threads)", c0, c0 + T, n, pos + c0,
+                             pool_->active());
+        ELSERV_TIMED("model.forward", 0);
+        {
+            ELSERV_TIMED("op.embed", (double)T * embed_.rb);
+            for (int t = 0; t < T; t++) embed(tokens[c0 + t], h_.data() + (size_t)t * Hd);
+        }
         for (int l = 0; l < g.layers; l++) {
             if (lookahead && T == 1 && store_->prefetch_useful()) predict_and_prefetch(l);
             if (T == 1 && l == 0) decode_steps_++;
@@ -648,18 +744,25 @@ void Model::forward(const int* tokens, int n, int pos, float* logits, bool all_l
             double t1 = now_s();
             rs_.t_attn += t1 - t0;
             const Layer& y = L_[l];
-            pool_->run(T, [&](int t, int) {
-                rmsnorm(h_.data() + (size_t)t * Hd, y.post_norm, xn_.data() + (size_t)t * Hd, Hd, g.eps);
-                quantize_q8a(xn_.data() + (size_t)t * Hd, xq_.data() + (size_t)t * (Hd / QK), Hd);
-            });
+            {
+                ELSERV_TIMED("op.ffn.norm", 0);
+                pool_->run(T, [&](int t, int) {
+                    rmsnorm(h_.data() + (size_t)t * Hd, y.post_norm, xn_.data() + (size_t)t * Hd, Hd, g.eps);
+                    quantize_q8a(xn_.data() + (size_t)t * Hd, xq_.data() + (size_t)t * (Hd / QK), Hd);
+                });
+            }
             if (g.moe[l]) {
                 moe(l, T);
                 rs_.t_moe += now_s() - t1;
             } else {
+                ELSERV_TIMED("op.dense", y.gate.bytes() + y.up.bytes() + y.down.bytes());
                 dense_mlp(y.gate, y.up, y.down, T, mlp_out_.data(), false);
                 rs_.t_dense += now_s() - t1;
             }
-            for (size_t i = 0; i < (size_t)T * Hd; i++) h_[i] += mlp_out_[i];
+            {
+                ELSERV_TIMED("op.residual", 0);
+                for (size_t i = 0; i < (size_t)T * Hd; i++) h_[i] += mlp_out_[i];
+            }
             static const bool dbg = getenv("ELSERV_DEBUG") != nullptr;
             if (dbg && c0 == 0)
                 fprintf(stderr, "dbg L%d t0 attn_out[0..3] %.6f %.6f %.6f | h[0..3] %.6f %.6f %.6f\n", l, tmp_[0], tmp_[1], tmp_[2], h_[0], h_[1], h_[2]);
@@ -668,6 +771,7 @@ void Model::forward(const int* tokens, int n, int pos, float* logits, bool all_l
         double t2 = now_s();
         const int tfirst = all_logits ? 0 : T - 1;
         if (all_logits || c0 + T == n) {
+            ELSERV_TIMED("op.head", head_.bytes());
             const int nt = T - tfirst;
             for (int t = tfirst; t < T; t++) {
                 rmsnorm(h_.data() + (size_t)t * Hd, final_norm_, xn_.data() + (size_t)(t - tfirst) * Hd, Hd, g.eps);

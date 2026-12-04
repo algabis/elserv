@@ -15,6 +15,8 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "diag.h"
+#include "platform.h"
 
 namespace elserv {
 
@@ -51,8 +53,14 @@ class ThreadPool {
     void run(int ntasks, F&& fn) {
         if (ntasks <= 0) return;
         const int na = active_;
+        diag::PoolStats& st = diag::pool();
+        const int ph = diag::phase();
+        const double t0 = now_s();
+        st.jobs[ph]++;
+        st.tasks[ph] += (uint64_t)ntasks;
         if (na == 1 || ntasks == 1) {
             for (int t = 0; t < ntasks; t++) fn(t, 0);
+            st.seconds[ph] += now_s() - t0;
             return;
         }
         std::function<void(int, int)> f = fn;
@@ -67,12 +75,16 @@ class ThreadPool {
         }
         cv_.notify_all();
         work(0);
+        const double t_mine = now_s();
         // Spin briefly, then sleep: tasks here last microseconds to milliseconds.
         int spins = 0;
         while (done_.load(std::memory_order_acquire) < na - 1) {
             if (++spins > 2000) std::this_thread::yield();
         }
         job_ = nullptr;
+        const double t_end = now_s();
+        st.seconds[ph] += t_end - t0;
+        st.straggler_s[ph] += t_end - t_mine;
     }
 
    private:
@@ -84,6 +96,7 @@ class ThreadPool {
         }
     }
     void loop(int tid) {
+        prefer_performance_thread();
         uint64_t seen = 0;
         while (true) {
             // Spin on the generation counter first (cheap wake-up between back-to-back

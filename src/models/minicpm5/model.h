@@ -109,6 +109,8 @@ class Model {
     ExpertStore& store() { return *store_; }
     const RunStats& run_stats() const { return rs_; }
     void print_memory() const;
+    // Push store, lookahead and memory figures into diag (call before a report).
+    void publish_diag() const;
     void reset_stats() { store_->stats = ExpertStats(); rs_ = RunStats(); }
     std::string describe() const;
     ThreadPool& pool() { return *pool_; }

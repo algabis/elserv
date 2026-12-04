@@ -26,7 +26,7 @@ endif()
 include_directories(src/core src/models/${ELSERV_MODEL})
 file(GLOB ELSERV_MODEL_SRC src/models/${ELSERV_MODEL}/*.cpp)
 add_library(elserv_core STATIC src/core/kernels.cpp src/core/experts.cpp src/core/tokenizer.cpp
-            src/core/platform.cpp src/core/probe.cpp src/core/plan.cpp)
+            src/core/platform.cpp src/core/probe.cpp src/core/plan.cpp src/core/diag.cpp)
 target_link_libraries(elserv_core Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
   target_link_libraries(elserv_core psapi)

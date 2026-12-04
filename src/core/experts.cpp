@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <climits>
 #include "common.h"
+#include "diag.h"
 
 namespace elserv {
 
@@ -21,6 +22,7 @@ void MmapStore::warm_all() {
     if (warm_.joinable()) return;
     const uint64_t total = stride_ * (uint64_t)seen_.size();
     warm_ = std::thread([this, total] {
+        const double t0 = now_s();
         const uint64_t chunk = 256ull << 20;
         for (uint64_t o = 0; o < total && !warm_stop_; o += chunk) {
             const uint64_t len = std::min(chunk, total - o);
@@ -35,6 +37,9 @@ void MmapStore::warm_all() {
             (void)sink;
         }
         if (!warm_stop_) warm_done_ = true;
+        // log only: diag's counters belong to the driving thread
+        diag::log("store", "experts warmed: %s in %.2f s (%.2f GB/s)%s", human_bytes((double)total).c_str(),
+                  now_s() - t0, total / std::max(1e-9, now_s() - t0) / 1e9, warm_stop_ ? " (stopped early)" : "");
     });
 }
 
@@ -78,6 +83,8 @@ CacheStore::CacheStore(const std::string& path, uint64_t offset, uint64_t stride
     ref_.assign(nslots_, 0);
     stamp_.assign(nslots_, 0);
     for (int i = 0; i < std::max(1, io_threads); i++) io_.emplace_back([this] { io_loop(); });
+    diag::log("store", "expert cache: %d of %d slots (%s), %d I/O threads, %s reads", nslots_, nkeys_,
+              human_bytes((double)want).c_str(), std::max(1, io_threads), direct_ ? "direct" : "buffered");
 }
 
 CacheStore::~CacheStore() {

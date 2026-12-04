@@ -6,6 +6,7 @@
 #include <vector>
 #include <algorithm>
 #include <sstream>
+#include "diag.h"
 #include "model.h"
 #include "plan.h"
 #include "platform.h"
@@ -33,6 +34,7 @@ modes (default: one chat turn with -p):
 generation:
   -n, --n-predict N     max new tokens (default 512)
   --temp F              temperature, 0 = greedy (default 1.0, the model's default)
+  --ignore-eos          keep generating past end-of-text (fixed-length benchmarks)
   --top-p F             nucleus sampling (default 0.95)
   --top-k N             (default 0 = off)
   --repeat-penalty F    (default 1.0 = off)
@@ -56,6 +58,13 @@ memory and speed:
   --no-direct           do not bypass the OS page cache for expert reads
   --kv-f32              f32 KV cache (default f16)
   --trace-experts FILE  record routed experts per decode step (for tools/sim_cache.py)
+
+diagnostics:
+  --stats               per-op time, bytes and GB/s for prefill and decode, thread-pool
+                        straggler wait, expert store, memory snapshots
+  --diag-json FILE      the same as JSON (tools/bench stores it with every run)
+  --trace FILE          timeline of every op (open in ui.perfetto.dev or chrome://tracing)
+  --log LIST            component logs: load,plan,mem,store or all (also ELSERV_LOG=...)
 
 other:
   --tokenizer PATH      tokenizer.json, if not embedded in the .mc5
@@ -96,6 +105,9 @@ struct Session {
     int think_end = -1;
     double t_prefill = 0, t_decode = 0;
     int n_prefill = 0, n_decode = 0;
+    // Time to first token: from the first feed() of a request to the first sampled token.
+    double t_request = -1, ttft = -1, load_s = 0;
+    std::string diag_json;
 
     Session(Model& mm, Tokenizer& t) : m(mm), tk(t), logits(mm.cfg().vocab) {
         for (int e : m.cfg().eos) stops.push_back(e);
@@ -109,6 +121,7 @@ struct Session {
         if (toks.empty()) return;
         if ((int)(hist.size() + toks.size()) >= m.ctx()) die("context full (%zu tokens); raise --ctx or /reset", hist.size() + toks.size());
         double t0 = now_s();
+        if (t_request < 0) t_request = t0;
         m.forward(toks.data(), (int)toks.size(), (int)hist.size(), logits.data());
         t_prefill += now_s() - t0;
         n_prefill += (int)toks.size();
@@ -123,6 +136,10 @@ struct Session {
         std::vector<int> recent;
         for (int i = 0; i < n_predict; i++) {
             int tok = smp.sample(logits.data(), (int)logits.size(), recent);
+            if (i == 0 && t_request >= 0 && ttft < 0) {
+                ttft = now_s() - t_request;
+                diag::snapshot("first token");
+            }
             recent.push_back(tok);
             if (recent.size() > 64) recent.erase(recent.begin());
             std::string piece = tk.decode(tok);
@@ -161,10 +178,32 @@ struct Session {
     }
 
     void report() {
-        fprintf(stderr, "\n[prefill %d tok in %.2fs = %.1f tok/s | decode %d tok in %.2fs = %.2f tok/s | peak RSS %s]\n",
-                n_prefill, t_prefill, n_prefill / std::max(1e-9, t_prefill), n_decode, t_decode,
+        fprintf(stderr, "\n[prefill %d tok in %.2fs = %.1f tok/s | ttft %.0f ms | decode %d tok in %.2fs = %.2f tok/s | peak RSS %s]\n",
+                n_prefill, t_prefill, n_prefill / std::max(1e-9, t_prefill), ttft * 1e3, n_decode, t_decode,
                 n_decode / std::max(1e-9, t_decode), human_bytes(peak_rss_bytes()).c_str());
+        // One machine-readable line for tools/bench (the fields every engine is measured on).
+        fprintf(stderr,
+                "[metrics] {\"load_s\": %.4f, \"prefill_tokens\": %d, \"prefill_s\": %.4f, \"ttft_s\": %.4f, "
+                "\"decode_tokens\": %d, \"decode_s\": %.4f, \"peak_rss\": %.0f, \"threads_decode\": %d, "
+                "\"threads_prefill\": %d, \"ctx\": %d}\n",
+                load_s, n_prefill, t_prefill, ttft, n_decode, t_decode, peak_rss_bytes(), m.threads_decode(),
+                m.threads_prefill(), m.ctx());
+        diag::snapshot("report");
+        diag::gauge("run.load_s", load_s);
+        diag::gauge("run.ttft_s", ttft);
+        diag::gauge("run.prefill_tps", n_prefill / std::max(1e-9, t_prefill));
+        diag::gauge("run.decode_tps", n_decode / std::max(1e-9, t_decode));
+        m.publish_diag();
+        if (!diag_json.empty()) {
+            FILE* f = fopen(diag_json.c_str(), "wb");
+            if (!f) die("cannot write %s", diag_json.c_str());
+            fputs(diag::report_json().c_str(), f);
+            fputs("\n", f);
+            fclose(f);
+        }
+        diag::write_trace();
         if (!stats) return;
+        fputs(diag::report_text().c_str(), stderr);
         const ExpertStats& s = m.store().stats;
         const RunStats& r = m.run_stats();
         const double req = std::max<double>(1, s.requests);
@@ -360,6 +399,10 @@ static int run_probe(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+    // Before anything is timed: a throttled process measures (and runs) up to 5x slower.
+    const bool full_speed = prefer_performance_process() && prefer_performance_thread();
+    diag::note("power_throttling", full_speed ? "opted out" : "could not opt out");
+    if (!full_speed) diag::log("plan", "the OS refused to exempt elserv from power throttling");
     if (argc > 1 && std::string(argv[1]) == "probe") return run_probe(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "plan") return run_plan(argc, argv);
     Options opt;
@@ -367,6 +410,8 @@ int main(int argc, char** argv) {
     bool user_threads = false, user_tp = false, user_mode = false, user_mem = false, user_ctx = false, no_plan = false;
     std::string model, tokens_s, dump, prompt, system, tok_path;
     bool decode = false, raw = false, interactive = false, stats = false, no_think = false, hide_think = false;
+    bool ignore_eos = false;
+    std::string diag_json;
     int n_predict = 512, bench = 0, top_k = 0;
     float temp = 1.0f, top_p = 0.95f, rep = 1.0f;
     uint64_t seed = 1;
@@ -391,8 +436,12 @@ int main(int argc, char** argv) {
         else if (a == "--repeat-penalty") rep = (float)atof(next());
         else if (a == "--seed") seed = strtoull(next(), nullptr, 10);
         else if (a == "--no-think") no_think = true;
+        else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--hide-think") hide_think = true;
         else if (a == "--stats") stats = true;
+        else if (a == "--diag-json") diag_json = next();
+        else if (a == "--trace") diag::enable_trace(next());
+        else if (a == "--log") diag::enable_log(next());
         else if (a == "--tokenizer") tok_path = next();
         else if (a == "--tokens") tokens_s = next();
         else if (a == "--dump-logits") dump = next();
@@ -421,14 +470,17 @@ int main(int argc, char** argv) {
         const Footprint fp = Model::footprint(model);
         plan = plan_for(machine_profile(model, true), fp, false);
         apply_plan(plan, opt, user_threads, user_tp, user_mode, user_mem, user_ctx);
+        diag::log("plan", "%s", plan.to_json().c_str());
     }
+    diag::snapshot("start");
     if (opt.prefetch_depth < 0) opt.prefetch_depth = 1;
 
     double t0 = now_s();
     Model m(model, opt);
+    const double load_s = now_s() - t0;
     fprintf(stderr, "%s\n", m.describe().c_str());
     m.print_memory();
-    fprintf(stderr, "loaded in %.2fs\n", now_s() - t0);
+    fprintf(stderr, "loaded in %.2fs\n", load_s);
 
     // ---- test hook: raw token ids in, logits out
     if (!tokens_s.empty()) {
@@ -463,12 +515,17 @@ int main(int argc, char** argv) {
             if (user_tp) m.set_threads(plan.threads_decode, opt.threads_prefill);
         }
         fputs(plan.summary().c_str(), stderr);
+        diag::note("plan.mode", plan.mode);
     }
+    diag::reset();  // tuning passes are not part of the request
 
     Session S(m, tk);
     S.smp.temp = temp; S.smp.top_p = top_p; S.smp.top_k = top_k; S.smp.rep_penalty = rep;
     S.smp.seed(seed);
     S.think = !no_think; S.hide_think = hide_think; S.stats = stats; S.n_predict = n_predict;
+    S.load_s = load_s;
+    S.diag_json = diag_json;
+    if (ignore_eos) S.stops.clear();
 
     if (bench > 0) {
         // Fixed workload: a short chat prompt, then exactly `bench` decode steps (no stop).

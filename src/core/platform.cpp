@@ -138,6 +138,34 @@ double peak_rss_bytes() {
     return (double)pmc.PeakWorkingSetSize;
 }
 
+bool prefer_performance_process() {
+    PROCESS_POWER_THROTTLING_STATE s = {};
+    s.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    s.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;  // take control of this policy...
+    s.StateMask = 0;                                           // ...and turn throttling off
+    return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s) != 0;
+}
+
+bool prefer_performance_thread() {
+    THREAD_POWER_THROTTLING_STATE s = {};
+    s.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    s.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    s.StateMask = 0;
+    return SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &s, sizeof s) != 0;
+}
+
+ProcMem proc_mem() {
+    ProcMem r;
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof pmc)) {
+        r.rss = (double)pmc.WorkingSetSize;
+        r.peak_rss = (double)pmc.PeakWorkingSetSize;
+        r.private_bytes = (double)pmc.PrivateUsage;
+        r.page_faults = pmc.PageFaultCount;  // Windows does not split soft and hard faults here
+    }
+    return r;
+}
+
 void* dl_open(const char* const* names, int n) {
     for (int i = 0; i < n; i++)
         if (HMODULE h = LoadLibraryA(names[i])) return (void*)h;
@@ -270,6 +298,33 @@ double peak_rss_bytes() {
 #else
     return (double)ru.ru_maxrss * 1024.0;  // KB on Linux
 #endif
+}
+
+bool prefer_performance_process() { return true; }
+bool prefer_performance_thread() { return true; }
+
+ProcMem proc_mem() {
+    ProcMem r;
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    r.page_faults = (uint64_t)ru.ru_minflt + (uint64_t)ru.ru_majflt;
+    r.major_faults = (uint64_t)ru.ru_majflt;
+    r.peak_rss = peak_rss_bytes();
+#if defined(__linux__)
+    // statm: size resident shared text lib data dt (pages); private ~ resident - shared
+    if (FILE* f = fopen("/proc/self/statm", "r")) {
+        unsigned long size = 0, res = 0, shared = 0;
+        if (fscanf(f, "%lu %lu %lu", &size, &res, &shared) == 3) {
+            const double pg = (double)sysconf(_SC_PAGESIZE);
+            r.rss = res * pg;
+            r.private_bytes = (res - shared) * pg;
+        }
+        fclose(f);
+    }
+#else
+    r.rss = r.peak_rss;
+#endif
+    return r;
 }
 
 #endif
