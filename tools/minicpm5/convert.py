@@ -78,10 +78,15 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
+CHUNK_ROWS = 8192  # quantize big tensors in row chunks: caps temporaries at ~200 MB
+
+
 def encode(w, dtype):
     w = np.ascontiguousarray(w)
     if w.ndim == 1:
         w = w[None, :]
+    if dtype in QSIZE and w.shape[0] > CHUNK_ROWS:
+        return b"".join(encode(w[i:i + CHUNK_ROWS], dtype) for i in range(0, w.shape[0], CHUNK_ROWS))
     if dtype == "f32":
         return w.astype(np.float32).tobytes()
     if dtype == "bf16":
@@ -153,31 +158,57 @@ def normalise_config(c):
 # ----------------------------------------------------------------------------- sources
 
 class HFSource:
+    """Reads safetensors shards with plain positioned reads, one tensor at a time. No torch:
+    safetensors' loaders map copy-on-write, which Windows charges in full against the commit
+    limit (29 GB for this model). Plain reads also keep touched pages out of our working set
+    (a read-only mmap left ~5 GB resident and grew), so peak memory is one tensor's worth."""
+    DT = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32}
+
     def __init__(self, d):
-        from safetensors import safe_open
         self.d = d
         idx = os.path.join(d, "model.safetensors.index.json")
         if os.path.exists(idx):
-            wm = json.load(open(idx))["weight_map"]
-            files = sorted(set(wm.values()))
+            files = sorted(set(json.load(open(idx))["weight_map"].values()))
         else:
             files = ["model.safetensors"]
-        self.where = {}
-        self.handles = {}
+        self.where = {}  # name -> (path, dtype, shape, start)
         for f in files:
-            h = safe_open(os.path.join(d, f), "pt")
-            self.handles[f] = h
-            for k in h.keys():
-                self.where[k] = f
+            path = os.path.join(d, f)
+            with open(path, "rb") as fh:
+                n = struct.unpack("<Q", fh.read(8))[0]
+                hdr = json.loads(fh.read(n))
+            base = 8 + n
+            for k, v in hdr.items():
+                if k == "__metadata__":
+                    continue
+                if v["dtype"] not in self.DT:
+                    sys.exit(f"{k}: unsupported dtype {v['dtype']}")
+                self.where[k] = (path, v["dtype"], v["shape"], base + v["data_offsets"][0])
         self.cfg = json.load(open(os.path.join(d, "config.json")))
 
     def has(self, k):
         return k in self.where
 
+    def _read(self, k, first=None):
+        """Whole tensor, or only row `first` of the leading dimension (one fused expert)."""
+        path, dt, shape, start = self.where[k]
+        t = np.dtype(self.DT[dt])
+        if first is not None:
+            shape = shape[1:]
+            start += first * int(np.prod(shape)) * t.itemsize
+        n = int(np.prod(shape)) if shape else 1
+        return np.fromfile(path, t, n, offset=start).reshape(shape), dt
+
+    @staticmethod
+    def _f32(a, dt):
+        if dt == "BF16":  # exact: bf16 is the top half of an f32
+            return (a.astype(np.uint32) << 16).view(np.float32)
+        return a.astype(np.float32)
+
     def get(self, k):
         if k not in self.where:
             sys.exit(f"tensor '{k}' not found in checkpoint")
-        return self.handles[self.where[k]].get_tensor(k).float().numpy()
+        return self._f32(*self._read(k))
 
     def expert(self, l, e):
         """Return (gate[I,H], up[I,H], down[H,I]) for either per-expert or fused layouts."""
@@ -185,11 +216,9 @@ class HFSource:
         if self.has(f"{p}.{e}.gate_proj.weight"):
             return (self.get(f"{p}.{e}.gate_proj.weight"), self.get(f"{p}.{e}.up_proj.weight"),
                     self.get(f"{p}.{e}.down_proj.weight"))
-        h = self.handles[self.where[f"{p}.gate_up_proj"]]
-        gu = h.get_slice(f"{p}.gate_up_proj")[e].float().numpy()
+        gu = self._f32(*self._read(f"{p}.gate_up_proj", e))
         I = gu.shape[0] // 2
-        dn = self.handles[self.where[f"{p}.down_proj"]].get_slice(f"{p}.down_proj")[e].float().numpy()
-        return gu[:I], gu[I:], dn
+        return gu[:I], gu[I:], self._f32(*self._read(f"{p}.down_proj", e))
 
 
 class SyntheticSource:
