@@ -94,9 +94,9 @@ def parse_llama(err):
     def grab(label):
         m = re.search(label + r"\s*=\s*([\d.]+) ms(?: /\s*(\d+) (?:tokens|runs))?", err)
         return (float(m.group(1)) / 1e3, int(m.group(2)) if m.group(2) else 0) if m else (None, None)
-    load, _ = grab(r"llama_perf_context_print:\s+load time")
-    pp, pn = grab(r"llama_perf_context_print:\s+prompt eval time")
-    ev, en = grab(r"llama_perf_context_print:\s+eval time")
+    load, _ = grab(r"(?:llama_perf_context_print|common_perf_print):\s+load time")
+    pp, pn = grab(r"(?:llama_perf_context_print|common_perf_print):\s+prompt eval time")
+    ev, en = grab(r"(?:llama_perf_context_print|common_perf_print):\s+eval time")
     if pp is None or ev is None:
         raise RuntimeError("no llama_perf lines:\n" + err[-2000:])
     th = re.search(r"n_threads = (\d+) \(n_threads_batch = (\d+)\)", err)
@@ -123,10 +123,18 @@ def main():
     ap.add_argument("--spec", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--only", help="run only engines whose name contains this text (one engine family at a "
+                                   "time keeps two model files from competing for RAM)")
+    ap.add_argument("--prompt", help="run only this prompt")
     a = ap.parse_args()
     spec = json.load(open(a.spec))
+    if a.only:
+        spec["engines"] = [e for e in spec["engines"] if a.only in e["name"]]
+        if not spec["engines"]:
+            sys.exit(f"no engine name contains {a.only!r}")
     here = os.path.dirname(os.path.abspath(a.spec))
-    prompts = {k: os.path.normpath(os.path.join(here, v)) for k, v in spec["prompts"].items()}
+    prompts = {k: os.path.normpath(os.path.join(here, v)) for k, v in spec["prompts"].items()
+               if not a.prompt or k == a.prompt}
     n = spec.get("n_predict", 128)
     rows, raw = [], []
     jl = open(os.path.splitext(a.out)[0] + ".jsonl", "w")
@@ -186,6 +194,7 @@ def main():
                    f"{fmt_med([r['peak_wset'] for r in res], gib)} | {fmt_med([r['peak_private'] for r in res], gib)} | "
                    f"{fmt_med([r['vram_used'] for r in res], gib)} |")
     out += ["", "Commands:", ""] + [f"- `{eng['name']}`: `{' '.join(eng['cmd'])}`" for eng in spec["engines"]]
+    out += ["", f"Raw runs: `{os.path.basename(os.path.splitext(a.out)[0])}.jsonl`"]
     open(a.out, "w", encoding="utf-8").write("\n".join(out) + "\n")
     print("\n".join(out))
 
