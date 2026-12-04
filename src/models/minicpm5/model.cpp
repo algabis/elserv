@@ -176,7 +176,9 @@ void Model::load(const std::string& path) {
 
     const int nkeys = n_moe * g.n_experts;
     if (mmap_mode_) {
-        store_.reset(new MmapStore(map_, expert_off_, expert_stride_, expert_bytes_, opt_.prefetch_depth > 0));
+        auto* ms = new MmapStore(map_, expert_off_, expert_stride_, expert_bytes_, nkeys, opt_.prefetch_depth > 0);
+        store_.reset(ms);
+        if (opt_.prefetch_depth > 0) ms->warm_all();
     } else {
         const double slack = std::min(64e6, 0.03 * opt_.mem_budget);  // allocator + stack + tokenizer
         double avail = opt_.mem_budget - resident_trunk_ - kv_bytes_ - scratch_bytes_ - slack;
@@ -595,7 +597,7 @@ void Model::forward(const int* tokens, int n, int pos, float* logits, bool all_l
         const int T = std::min(Tmax_, n - c0);
         for (int t = 0; t < T; t++) embed(tokens[c0 + t], h_.data() + (size_t)t * Hd);
         for (int l = 0; l < g.layers; l++) {
-            if (lookahead && T == 1) predict_and_prefetch(l);
+            if (lookahead && T == 1 && store_->prefetch_useful()) predict_and_prefetch(l);
             if (T == 1 && l == 0) decode_steps_++;
             double t0 = now_s();
             attention(l, T, pos + c0);

@@ -51,12 +51,20 @@ class ExpertStore {
     virtual int capacity() const = 0;
     virtual const char* name() const = 0;
     virtual double resident_bytes() const = 0;
+    // False once a prefetch can no longer help (every expert already resident). The caller
+    // then skips predicting altogether: on a warm machine the predictor is pure overhead.
+    virtual bool prefetch_useful() const { return true; }
     ExpertStats stats;
 };
 
 class MmapStore : public ExpertStore {
    public:
-    MmapStore(const uint8_t* base, uint64_t offset, uint64_t stride, uint64_t bytes, bool advise);
+    MmapStore(const uint8_t* base, uint64_t offset, uint64_t stride, uint64_t bytes, int nkeys, bool advise);
+    ~MmapStore() override;
+    // Read the whole expert region into the page cache in the background (big sequential
+    // hints at disk speed). Once done, nothing is left to predict and prefetch_useful()
+    // turns false. Only call when the file fits in RAM (that is when mmap mode is picked).
+    void warm_all();
     void request(const int*, int) override {}
     void prefetch(const int* keys, int n) override;
     const uint8_t* acquire(int key) override;
@@ -64,11 +72,19 @@ class MmapStore : public ExpertStore {
     int capacity() const override { return INT32_MAX; }
     const char* name() const override { return "mmap"; }
     double resident_bytes() const override { return 0; }
+    bool prefetch_useful() const override { return advise_ && unseen_ > 0 && !warm_done_.load(std::memory_order_relaxed); }
 
    private:
     const uint8_t* base_;
     uint64_t off_, stride_, bytes_;
     bool advise_;
+    // mmap mode is chosen only when the file fits in RAM, so an expert read once stays in
+    // the page cache. Hinting it again is a wasted syscall: on Windows each
+    // PrefetchVirtualMemory walks the 1.8 MB range, ~540 calls/token = half of decode time.
+    std::vector<uint8_t> seen_;
+    int unseen_;
+    std::thread warm_;
+    std::atomic<bool> warm_stop_{false}, warm_done_{false};
 };
 
 class CacheStore : public ExpertStore {

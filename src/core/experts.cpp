@@ -9,18 +9,37 @@ namespace elserv {
 
 // ------------------------------------------------------------------ mmap
 
-MmapStore::MmapStore(const uint8_t* base, uint64_t offset, uint64_t stride, uint64_t bytes, bool advise)
-    : base_(base), off_(offset), stride_(stride), bytes_(bytes), advise_(advise) {}
+MmapStore::MmapStore(const uint8_t* base, uint64_t offset, uint64_t stride, uint64_t bytes, int nkeys, bool advise)
+    : base_(base), off_(offset), stride_(stride), bytes_(bytes), advise_(advise), seen_(nkeys, 0), unseen_(nkeys) {}
+
+MmapStore::~MmapStore() {
+    warm_stop_ = true;
+    if (warm_.joinable()) warm_.join();
+}
+
+void MmapStore::warm_all() {
+    if (warm_.joinable()) return;
+    const uint64_t total = stride_ * (uint64_t)seen_.size();
+    warm_ = std::thread([this, total] {
+        const uint64_t chunk = 256ull << 20;
+        for (uint64_t o = 0; o < total && !warm_stop_; o += chunk)
+            advise_willneed(base_ + off_ + o, std::min(chunk, total - o));
+        if (!warm_stop_) warm_done_ = true;
+    });
+}
 
 void MmapStore::prefetch(const int* keys, int n) {
     if (!advise_) return;
     for (int i = 0; i < n; i++) {
+        if (seen_[keys[i]]) continue;
         advise_willneed(base_ + off_ + (uint64_t)keys[i] * stride_, bytes_);
+        stats.prefetch_loads++;
     }
 }
 
 const uint8_t* MmapStore::acquire(int key) {
     stats.requests++;
+    if (!seen_[key]) { seen_[key] = 1; unseen_--; }
     stats.hits++;  // the page cache does not tell us; report as resident
     return base_ + off_ + (uint64_t)key * stride_;
 }
