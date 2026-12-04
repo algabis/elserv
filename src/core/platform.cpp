@@ -4,6 +4,7 @@
 #endif
 #include "platform.h"
 #include <algorithm>
+#include <filesystem>
 #include "common.h"
 
 #ifdef _WIN32
@@ -16,6 +17,7 @@
 #include <malloc.h>
 #else
 #include <cerrno>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -136,6 +138,22 @@ double peak_rss_bytes() {
     return (double)pmc.PeakWorkingSetSize;
 }
 
+void* dl_open(const char* const* names, int n) {
+    for (int i = 0; i < n; i++)
+        if (HMODULE h = LoadLibraryA(names[i])) return (void*)h;
+    return nullptr;
+}
+void* dl_sym(void* lib, const char* name) { return lib ? (void*)GetProcAddress((HMODULE)lib, name) : nullptr; }
+void dl_close(void* lib) { if (lib) FreeLibrary((HMODULE)lib); }
+
+std::string cache_dir() {
+    const char* base = getenv("LOCALAPPDATA");
+    std::filesystem::path p = std::filesystem::path(base ? base : ".") / "elserv";
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    return p.string();
+}
+
 #else
 // ============================================================== Linux / macOS
 
@@ -219,6 +237,30 @@ void* aligned_malloc(size_t alignment, size_t size) {
     return aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment);
 }
 void aligned_free(void* p) { free(p); }
+
+void* dl_open(const char* const* names, int n) {
+    for (int i = 0; i < n; i++)
+        if (void* h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL)) return h;
+    return nullptr;
+}
+void* dl_sym(void* lib, const char* name) { return lib ? dlsym(lib, name) : nullptr; }
+void dl_close(void* lib) { if (lib) dlclose(lib); }
+
+std::string cache_dir() {
+    std::filesystem::path p;
+#if defined(__APPLE__)
+    const char* home = getenv("HOME");
+    p = std::filesystem::path(home ? home : ".") / "Library" / "Caches" / "elserv";
+#else
+    const char* xdg = getenv("XDG_CACHE_HOME");
+    const char* home = getenv("HOME");
+    p = xdg && *xdg ? std::filesystem::path(xdg) / "elserv"
+                    : std::filesystem::path(home ? home : ".") / ".cache" / "elserv";
+#endif
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    return p.string();
+}
 
 double peak_rss_bytes() {
     struct rusage ru;

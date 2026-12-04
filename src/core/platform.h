@@ -72,4 +72,14 @@ void aligned_free(void* p);
 // Peak resident memory of this process, in bytes.
 double peak_rss_bytes();
 
+// Dynamic libraries (GPU drivers are loaded at runtime, so a machine without them still runs).
+// Returns nullptr if none of the names load.
+void* dl_open(const char* const* names, int n);
+void* dl_sym(void* lib, const char* name);
+void dl_close(void* lib);
+
+// Per-user cache directory for elserv (created if missing): %LOCALAPPDATA%\elserv,
+// ~/Library/Caches/elserv, or $XDG_CACHE_HOME/elserv (default ~/.cache/elserv).
+std::string cache_dir();
+
 }  // namespace elserv

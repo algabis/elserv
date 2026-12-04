@@ -4,17 +4,18 @@
 # MODEL selects the model adapter compiled into the binary (src/models/<MODEL>).
 CXX      ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread
+LDLIBS   ?= -ldl
 ARCH     ?= -march=native
 MODEL    ?= minicpm5
 INC      := -Isrc/core -Isrc/models/$(MODEL)
-CORE_SRC := src/core/kernels.cpp src/core/experts.cpp src/core/tokenizer.cpp src/core/platform.cpp
+CORE_SRC := src/core/kernels.cpp src/core/experts.cpp src/core/tokenizer.cpp src/core/platform.cpp src/core/probe.cpp
 SRC      := $(CORE_SRC) $(wildcard src/models/$(MODEL)/*.cpp) src/main.cpp
 HDR      := $(wildcard src/core/*.h src/models/$(MODEL)/*.h)
 
 all: build/elserv build/test_kernels build/test_tokenizer build/bench_kernels
 
 build/elserv: $(SRC) $(HDR) | build
-	$(CXX) $(CXXFLAGS) $(ARCH) $(INC) $(SRC) -o $@
+	$(CXX) $(CXXFLAGS) $(ARCH) $(INC) $(SRC) -o $@ $(LDLIBS)
 build/test_kernels: tests/test_kernels.cpp src/core/kernels.cpp $(HDR) | build
 	$(CXX) $(CXXFLAGS) $(ARCH) $(INC) tests/test_kernels.cpp src/core/kernels.cpp -o $@
 build/test_tokenizer: tests/test_tokenizer.cpp src/core/tokenizer.cpp $(HDR) | build

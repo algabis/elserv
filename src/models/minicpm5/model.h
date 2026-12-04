@@ -21,6 +21,7 @@
 #include "json.h"
 #include "kernels.h"
 #include "platform.h"
+#include "probe.h"
 #include "threadpool.h"
 
 namespace elserv {
@@ -79,6 +80,16 @@ struct RunStats {
 
 class Model {
    public:
+    // What the probe should time for this architecture: one routed expert,
+    // gate+up fused (2 x 512 rows over hidden 2048) and down (2048 rows over 512).
+    static Workload probe_workload() {
+        Workload w;
+        w.name = "minicpm5 routed expert";
+        w.matrices = {{1024, 2048}, {2048, 512}};
+        w.dtypes = {DType::Q4_0, DType::Q8_0};
+        w.block_bytes = 3ull * 512 * 2048 / 32 * sizeof(BlockQ4_0);  // 1.77 MB at q4_0
+        return w;
+    }
     Model(const std::string& path, const Options& opt);
     ~Model();
 

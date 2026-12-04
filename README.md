@@ -55,7 +55,7 @@ The test suite runs under Git Bash: `PYTHON=path/to/python bash tests/minicpm5/r
 ## Roadmap
 
 1. **Runtime CPU dispatch:** kernels chosen at startup (AVX2, AVX-VNNI, AVX-512, NEON) instead of at compile time.
-2. **Onboarding with zero configuration.** `elserv probe` detects the machine (instruction sets,
+2. **Onboarding with zero configuration.** `elserv probe` (done) detects the machine (instruction sets,
    performance vs efficiency cores, RAM, GPUs and free VRAM, PCIe link, disk) and times the
    engine's own kernels on the model's real shapes. `elserv plan` feeds that into a cost model
    of the adapter and picks where attention, the KV cache and every expert live, at which

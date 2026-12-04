@@ -1,16 +1,19 @@
 // main.cpp - elserv CLI (current adapter: MiniCPM5-MoE, packed as one .mc5 file).
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
 #include "model.h"
 #include "platform.h"
+#include "probe.h"
 #include "sampler.h"
 #include "tokenizer.h"
 
 using namespace elserv;
 
 static const char* kUsage = R"(usage: elserv -m MODEL.mc5 [options]
+       elserv probe [-m MODEL.mc5] [--quick] [--json]   scan and time this machine
 
 modes (default: one chat turn with -p):
   -p, --prompt TEXT     user message (chat) or raw text (--raw)
@@ -170,7 +173,31 @@ struct Session {
     }
 };
 
+// elserv probe: detect the hardware, time the kernels on this model's shapes, save the profile.
+static int run_probe(int argc, char** argv) {
+    std::string model;
+    bool quick = false, json = false;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if ((a == "-m" || a == "--model") && i + 1 < argc) model = argv[++i];
+        else if (a == "--quick") quick = true;
+        else if (a == "--json") json = true;
+        else die("probe: unknown option %s", a.c_str());
+    }
+    fprintf(stderr, "probing this machine%s...\n", quick ? " (quick)" : "");
+    MachineProfile m = detect_machine();
+    measure_machine(m, Model::probe_workload(), model, quick);
+    const std::string js = m.to_json();
+    const std::string path = cache_dir() + "/profile-" + m.fingerprint() + ".json";
+    std::ofstream(path, std::ios::binary) << js;
+    if (json) fputs(js.c_str(), stdout);
+    else fprintf(stdout, "%s", m.summary().c_str());
+    fprintf(stderr, "profile saved to %s\n", path.c_str());
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "probe") return run_probe(argc, argv);
     Options opt;
     std::string model, tokens_s, dump, prompt, system, tok_path;
     bool decode = false, raw = false, interactive = false, stats = false, no_think = false, hide_think = false;
