@@ -20,6 +20,7 @@
 #include "experts.h"
 #include "json.h"
 #include "kernels.h"
+#include "plan.h"
 #include "platform.h"
 #include "probe.h"
 #include "threadpool.h"
@@ -60,7 +61,8 @@ struct Layer {
 struct Options {
     std::string mode = "auto";  // auto | mmap | stream
     double mem_budget = 0;      // bytes, stream mode
-    int threads = 0;
+    int threads = 0;            // decode threads (0 = all)
+    int threads_prefill = 0;    // prefill threads (0 = same pool size as decode, all active)
     int io_threads = 4;
     int ctx = 4096;
     bool kv_f32 = false;
@@ -90,7 +92,13 @@ class Model {
         w.block_bytes = 3ull * 512 * 2048 / 32 * sizeof(BlockQ4_0);  // 1.77 MB at q4_0
         return w;
     }
+    // What the planner needs to know about a converted file, read from its header only.
+    static Footprint footprint(const std::string& path);
     Model(const std::string& path, const Options& opt);
+    // Change thread counts between calls to forward() (used by the tuner).
+    void set_threads(int decode, int prefill);
+    int threads_decode() const { return td_; }
+    int threads_prefill() const { return tp_; }
     ~Model();
 
     // Run `n` tokens starting at position `pos`. Writes logits of the last token (or of
@@ -140,6 +148,7 @@ class Model {
     bool mmap_mode_ = true;
 
     std::unique_ptr<ThreadPool> pool_;
+    int td_ = 1, tp_ = 1;
     std::unique_ptr<ExpertStore> store_;
 
     // KV cache: [layer][kv_head][pos][head_dim], f16 or f32

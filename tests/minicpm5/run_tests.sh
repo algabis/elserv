@@ -47,7 +47,7 @@ check "$PY" tests/tokenizer_parity.py "$(dirname "$BIN")/test_tokenizer"
 
 echo "== determinism: memory budget, mode, threads, prefetch must not change one bit"
 run -m "$W/q4.mc5" --tokens "$TOK" --decode --dump-logits "$W/ref.bin" -t 1
-for args in "-t 2" "-t 3" "--mode stream --mem 5.3M" "--mode stream --mem 4.9M -t 2" "--mode stream --mem 5.3M --prefetch-depth 0" \
+for args in "-t 2" "-t 3" "-t 2 --threads-prefill 4" "--mode stream --mem 5.3M" "--mode stream --mem 4.9M -t 2" "--mode stream --mem 5.3M --prefetch-depth 0" \
             "--mode stream --mem 5.3M --prefetch-depth 3" "--mode stream --mem 40M --no-direct" "--mode mmap --prefetch-depth 0"; do
     run -m "$W/q4.mc5" --tokens "$TOK" --decode --dump-logits "$W/x.bin" $args
     if cmp -s "$W/ref.bin" "$W/x.bin"; then echo "PASS byte-identical: $args"; else echo "FAIL differs: $args"; fail=1; fi
@@ -56,5 +56,8 @@ done
 run -m "$W/q4.mc5" --tokens "$TOK" --dump-logits "$W/p1.bin"
 run -m "$W/q4.mc5" --tokens "$TOK" --dump-logits "$W/p2.bin" --mode stream --mem 4.9M
 if cmp -s "$W/p1.bin" "$W/p2.bin"; then echo "PASS byte-identical: prefill, grouped experts, 4 slots for 32 experts"; else echo "FAIL prefill grouping differs"; fail=1; fi
+# prefill on a different thread count than decode (threads outside the active set park)
+run -m "$W/q4.mc5" --tokens "$TOK" --dump-logits "$W/p3.bin" -t 1 --threads-prefill 3
+if cmp -s "$W/p1.bin" "$W/p3.bin"; then echo "PASS byte-identical: prefill on 3 threads, decode on 1"; else echo "FAIL prefill thread split differs"; fail=1; fi
 
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME TESTS FAILED"; exit 1; }

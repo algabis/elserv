@@ -19,9 +19,59 @@ static void rmsnorm(const float* x, const float* w, float* y, int n, float eps) 
 // ------------------------------------------------------------------ loading
 
 Model::Model(const std::string& path, const Options& opt) : opt_(opt), path_(path) {
-    int nt = opt_.threads > 0 ? opt_.threads : (int)std::max(1u, std::thread::hardware_concurrency());
-    pool_.reset(new ThreadPool(nt));
+    const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
+    td_ = opt_.threads > 0 ? opt_.threads : hw;
+    tp_ = opt_.threads_prefill > 0 ? opt_.threads_prefill : td_;
+    pool_.reset(new ThreadPool(std::max({td_, tp_, opt_.threads > 0 || opt_.threads_prefill > 0 ? 1 : hw})));
     load(path);
+}
+
+void Model::set_threads(int decode, int prefill) {
+    td_ = std::clamp(decode, 1, pool_->size());
+    tp_ = std::clamp(prefill, 1, pool_->size());
+}
+
+static Json read_header(File& f, const std::string& path, std::string* raw = nullptr) {
+    char head[16];
+    f.read_at(head, 16, 0);
+    if (memcmp(head, "MC5PACK1", 8)) die("%s is not an .mc5 file (convert it with tools/minicpm5/convert.py)", path.c_str());
+    uint64_t hlen;
+    memcpy(&hlen, head + 8, 8);
+    std::string hj(hlen, 0);
+    f.read_at(&hj[0], hlen, 16);
+    if (raw) *raw = hj;
+    return Json::parse(hj.data(), hj.size());
+}
+
+Footprint Model::footprint(const std::string& path) {
+    File f;
+    if (!f.open(path)) die("cannot open model file %s", path.c_str());
+    std::string raw;
+    Json H = read_header(f, path, &raw);
+    const Json& c = H["config"];
+    const Json& ex = H["experts"];
+    Footprint fp;
+    fp.model = "MiniCPM5-MoE";
+    fp.expert_dtype = ex["dtype"].str();
+    fp.file_bytes = (double)f.size();
+    fp.expert_bytes = (double)ex["stride"].i64();
+    const int n_moe = (int)ex["layers"].size(), E = (int)ex["n_experts"].i64();
+    fp.experts_total = n_moe * E;
+    fp.experts_per_token = n_moe * (int)c["topk"].i64();
+    // Every token reads all tensors except the embedding table (one row) and the routed experts.
+    double dense = 0;
+    for (auto& kv : H["tensors"].o)
+        if (kv.first != "model.embed_tokens.weight") dense += (double)kv.second["nbytes"].i64();
+    fp.dense_bytes_per_token = dense;
+    fp.kv_bytes_per_token = (double)c["layers"].i64() * c["kv_heads"].i64() * c["head_dim"].i64() * 2 * 2;  // f16 K+V
+    fp.max_ctx = (int)std::min<int64_t>(c["max_pos"].i64(), 1 << 20);
+    uint64_t h = 1469598103934665603ull;  // FNV-1a over size + header: changes when the file does
+    std::string key = std::to_string(f.size()) + raw;
+    for (unsigned char ch : key) { h ^= ch; h *= 1099511628211ull; }
+    char b[20];
+    snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
+    fp.id = b;
+    return fp;
 }
 
 Model::~Model() {
@@ -62,14 +112,7 @@ const float* Model::bind_f32(const Json& dir, const std::string& name, int n) {
 
 void Model::load(const std::string& path) {
     if (!file_.open(path)) die("cannot open model file %s", path.c_str());
-    char head[16];
-    file_.read_at(head, 16, 0);
-    if (memcmp(head, "MC5PACK1", 8)) die("%s is not an .mc5 file (convert it with tools/minicpm5/convert.py)", path.c_str());
-    uint64_t hlen;
-    memcpy(&hlen, head + 8, 8);
-    std::string hj(hlen, 0);
-    file_.read_at(&hj[0], hlen, 16);
-    Json H = Json::parse(hj.data(), hj.size());
+    Json H = read_header(file_, path);
     const Json& c = H["config"];
     if (c["arch"].str() != "minicpm5_moe") die("unsupported arch %s", c["arch"].str().c_str());
 
@@ -213,7 +256,7 @@ std::string Model::describe() const {
              "MiniCPM5-MoE: %d layers, hidden %d, %d/%d heads x %d, %d experts top-%d + %d shared, vocab %d\n"
              "weights: trunk %s, experts %s, lm_head %s | kernels: %s | threads: %d | experts: %s",
              g.layers, g.hidden, g.heads, g.kv_heads, g.head_dim, g.n_experts, g.topk, g.n_shared, g.vocab,
-             dtype_name(L_[0].q.t), dtype_name(expert_t_), dtype_name(head_.t), kernel_isa(), pool_->size(),
+             dtype_name(L_[0].q.t), dtype_name(expert_t_), dtype_name(head_.t), kernel_isa(), td_,
              store_->name());
     std::string r = b;
     if (!mmap_mode_) r += " (" + std::to_string(store_->capacity()) + " slots)";
@@ -242,7 +285,7 @@ void Model::embed(int tok, float* out) {
 
 void Model::matmul(const Tensor& W, int T, const float* X, const BlockQ8a* XQ, float* Y, int ldy) {
     const int rows = W.rows, cols = W.cols;
-    const int nt = pool_->size();
+    const int nt = pool_->active();
     int chunk = std::max(4, rows / (nt * 8));
     chunk = (chunk + 3) & ~3;
     const int ntask = (rows + chunk - 1) / chunk;
@@ -265,7 +308,7 @@ static void quantize_rows(ThreadPool& pool, const float* X, BlockQ8a* XQ, int T,
 // gate/up -> silu(g)*u, then down. Used for the dense layer and the shared expert.
 void Model::dense_mlp(const Tensor& G, const Tensor& U, const Tensor& Dn, int T, float* out, bool accumulate) {
     const int I = G.rows, Hd = cfg_.hidden;
-    const int nt = pool_->size();
+    const int nt = pool_->active();
     int chunk = std::max(4, I / (nt * 8));
     const int ntask = (I + chunk - 1) / chunk;
     pool_->run(ntask, [&](int task, int) {
@@ -595,6 +638,7 @@ void Model::forward(const int* tokens, int n, int pos, float* logits, bool all_l
     const bool lookahead = opt_.prefetch_depth > 0;
     for (int c0 = 0; c0 < n; c0 += Tmax_) {
         const int T = std::min(Tmax_, n - c0);
+        pool_->set_active(T > 1 ? tp_ : td_);
         for (int t = 0; t < T; t++) embed(tokens[c0 + t], h_.data() + (size_t)t * Hd);
         for (int l = 0; l < g.layers; l++) {
             if (lookahead && T == 1 && store_->prefetch_useful()) predict_and_prefetch(l);

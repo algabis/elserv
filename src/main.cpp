@@ -4,7 +4,10 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <sstream>
 #include "model.h"
+#include "plan.h"
 #include "platform.h"
 #include "probe.h"
 #include "sampler.h"
@@ -13,7 +16,12 @@
 using namespace elserv;
 
 static const char* kUsage = R"(usage: elserv -m MODEL.mc5 [options]
+       elserv plan -m MODEL.mc5 [--retune] [--no-tune] [--json]   show (and tune) the settings
        elserv probe [-m MODEL.mc5] [--quick] [--json]   scan and time this machine
+
+No flags are needed: the first run on a machine measures it and tunes for a few seconds,
+then every run plans memory, context and threads from what is free at that moment.
+The memory and speed options below override single choices of that plan.
 
 modes (default: one chat turn with -p):
   -p, --prompt TEXT     user message (chat) or raw text (--raw)
@@ -37,8 +45,10 @@ memory and speed:
   --mem SIZE            RAM budget, e.g. 2G, 6G. Streams experts from disk when the
                         file does not fit. Output is identical at every budget.
   --mode auto|mmap|stream
-  --ctx N               context length / KV cache size (default 4096)
-  -t, --threads N       compute threads (default: all cores)
+  --ctx N               context length / KV cache size (default: planned)
+  -t, --threads N       decode threads (default: planned)
+  --threads-prefill N   prefill threads (default: planned)
+  --no-plan             skip planning: defaults are all threads, mmap, context 4096
   --io-threads N        expert read threads in stream mode (default 4)
   --prefetch-depth N    router lookahead layers (default 1, 0 = off)
   --prefetch-extra N    extra speculative experts per layer (default 4)
@@ -173,6 +183,159 @@ struct Session {
     }
 };
 
+static std::string slurp(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return "";
+    std::ostringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+// Live detection (free RAM and VRAM change between runs) plus the machine's measurements,
+// taken once and cached.
+static MachineProfile machine_profile(const std::string& model, bool verbose) {
+    MachineProfile m = detect_machine();
+    if (!merge_measurements(m, slurp(profile_path(m.fingerprint())))) {
+        if (verbose) fprintf(stderr, "first run on this machine: measuring memory and kernels (a few seconds)...\n");
+        measure_machine(m, Model::probe_workload(), model, true);
+        std::ofstream(profile_path(m.fingerprint()), std::ios::binary) << m.to_json();
+    }
+    return m;
+}
+
+static void describe_tuned_threads(Plan& p) {
+    for (auto& r : p.reasons)
+        if (r.rfind("decode on", 0) == 0) {
+            char b[160];
+            snprintf(b, sizeof b, "decode on %d threads, prefill on %d (fastest measured; fewer threads win ties within 3%%)",
+                     p.threads_decode, p.threads_prefill);
+            r = b;
+        }
+}
+
+// Plan from live state; reuse thread counts tuned earlier for this machine and file.
+static Plan plan_for(const MachineProfile& mp, const Footprint& fp, bool retune) {
+    Plan p = make_plan(mp, fp);
+    Plan saved;
+    if (!retune && saved.from_json(slurp(plan_path(p.fingerprint, p.model_id))) && saved.tuned) {
+        p.threads_decode = saved.threads_decode;
+        p.threads_prefill = saved.threads_prefill;
+        p.tune_decode = saved.tune_decode;
+        p.tune_prefill = saved.tune_prefill;
+        p.tuned = true;
+        describe_tuned_threads(p);
+    }
+    return p;
+}
+
+static int argmax(const std::vector<float>& v) {
+    return (int)(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+// Time the real model at each candidate thread count. Two interleaved rounds, best of each,
+// after a warm-up that pulls the experts into memory. Fewer threads win ties within 3%:
+// same speed, more cores left for the user.
+static void tune(Model& m, const Tokenizer& tk, Plan& p, bool verbose) {
+    if (verbose) fprintf(stderr, "tuning threads on the real model (one time, ~15 s)...\n");
+    std::vector<int> toks{m.cfg().bos};
+    auto e = tk.encode("The quick brown fox jumps over the lazy dog while a mixture of experts decides "
+                       "which small networks should read each token, and the cache keeps the busy ones close.");
+    toks.insert(toks.end(), e.begin(), e.end());
+    const int n = std::min<int>((int)toks.size(), 48);
+    toks.resize(n);
+    std::vector<float> logits(m.cfg().vocab);
+    const int tp0 = p.threads_prefill, td0 = p.threads_decode;
+    auto prefill = [&](int th) {
+        m.set_threads(td0, th);
+        double t0 = now_s();
+        m.forward(toks.data(), n, 0, logits.data());
+        return n / (now_s() - t0);
+    };
+    auto decode = [&](int th, int steps) {
+        m.set_threads(th, tp0);
+        int tok = argmax(logits), pos = n;
+        double t0 = 0;
+        for (int i = 0; i < 4 + steps; i++) {
+            if (i == 4) t0 = now_s();
+            std::vector<float> lg(m.cfg().vocab);
+            m.forward(&tok, 1, pos++, lg.data());
+            tok = argmax(lg);
+        }
+        return steps / (now_s() - t0);
+    };
+    prefill(tp0);
+    decode(td0, 24);  // warm-up
+    std::vector<double> bd(p.cand_decode.size(), 0), bp(p.cand_prefill.size(), 0);
+    for (int round = 0; round < 2; round++) {
+        for (size_t i = 0; i < p.cand_prefill.size(); i++) bp[i] = std::max(bp[i], prefill(p.cand_prefill[i]));
+        for (size_t i = 0; i < p.cand_decode.size(); i++) bd[i] = std::max(bd[i], decode(p.cand_decode[i], 16));
+    }
+    auto pick = [](const std::vector<int>& c, const std::vector<double>& v) {
+        const double best = *std::max_element(v.begin(), v.end());
+        for (size_t i = 0; i < c.size(); i++)
+            if (v[i] >= 0.97 * best) return c[i];  // candidates are sorted ascending
+        return c.back();
+    };
+    p.tune_decode.clear();
+    p.tune_prefill.clear();
+    for (size_t i = 0; i < bd.size(); i++) p.tune_decode.push_back({p.cand_decode[i], bd[i]});
+    for (size_t i = 0; i < bp.size(); i++) p.tune_prefill.push_back({p.cand_prefill[i], bp[i]});
+    p.threads_decode = pick(p.cand_decode, bd);
+    p.threads_prefill = pick(p.cand_prefill, bp);
+    p.tuned = true;
+    describe_tuned_threads(p);
+    m.set_threads(p.threads_decode, p.threads_prefill);
+    std::ofstream(plan_path(p.fingerprint, p.model_id), std::ios::binary) << p.to_json();
+}
+
+static void apply_plan(const Plan& p, Options& opt, bool user_threads, bool user_tp, bool user_mode, bool user_mem,
+                       bool user_ctx) {
+    if (!user_mode && !user_mem) {
+        opt.mode = p.mode;
+        opt.mem_budget = p.mem_budget;
+    }
+    if (!user_ctx) opt.ctx = p.ctx;
+    // Size the pool for every candidate so tuning can try them all without reloading.
+    int pool = std::max(p.threads_decode, p.threads_prefill);
+    for (int c : p.cand_decode) pool = std::max(pool, c);
+    for (int c : p.cand_prefill) pool = std::max(pool, c);
+    if (!user_threads) opt.threads = p.tuned ? p.threads_decode : pool;
+    if (!user_tp) opt.threads_prefill = p.tuned ? p.threads_prefill : pool;
+    opt.prefetch_depth = opt.prefetch_depth < 0 ? p.prefetch_depth : opt.prefetch_depth;
+}
+
+// elserv plan: show the plan for this machine and file, tune it if needed, save it.
+static int run_plan(int argc, char** argv) {
+    std::string model;
+    bool retune = false, no_tune = false, json = false;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if ((a == "-m" || a == "--model") && i + 1 < argc) model = argv[++i];
+        else if (a == "--retune") retune = true;
+        else if (a == "--no-tune") no_tune = true;
+        else if (a == "--json") json = true;
+        else die("plan: unknown option %s", a.c_str());
+    }
+    if (model.empty()) die("plan: give the model with -m");
+    const Footprint fp = Model::footprint(model);
+    MachineProfile mp = machine_profile(model, true);
+    Plan p = plan_for(mp, fp, retune);
+    if (!p.tuned && !no_tune) {
+        Options opt;
+        apply_plan(p, opt, false, false, false, false, false);
+        opt.verbose = false;
+        Model m(model, opt);
+        Tokenizer tk;
+        const std::string tj = m.blob("tokenizer.json");
+        if (tj.empty()) die("plan: this .mc5 has no tokenizer embedded");
+        tk.load_json(tj);
+        tune(m, tk, p, true);
+    }
+    if (json) fputs(p.to_json().c_str(), stdout);
+    else fputs(p.summary().c_str(), stdout);
+    return 0;
+}
+
 // elserv probe: detect the hardware, time the kernels on this model's shapes, save the profile.
 static int run_probe(int argc, char** argv) {
     std::string model;
@@ -198,7 +361,10 @@ static int run_probe(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "probe") return run_probe(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "plan") return run_plan(argc, argv);
     Options opt;
+    opt.prefetch_depth = -1;  // -1: planned
+    bool user_threads = false, user_tp = false, user_mode = false, user_mem = false, user_ctx = false, no_plan = false;
     std::string model, tokens_s, dump, prompt, system, tok_path;
     bool decode = false, raw = false, interactive = false, stats = false, no_think = false, hide_think = false;
     int n_predict = 512, bench = 0, top_k = 0;
@@ -231,11 +397,13 @@ int main(int argc, char** argv) {
         else if (a == "--tokens") tokens_s = next();
         else if (a == "--dump-logits") dump = next();
         else if (a == "--decode") decode = true;
-        else if (a == "--mode") opt.mode = next();
-        else if (a == "--mem") opt.mem_budget = parse_bytes(next());
-        else if (a == "-t" || a == "--threads") opt.threads = atoi(next());
+        else if (a == "--mode") { opt.mode = next(); user_mode = true; }
+        else if (a == "--mem") { opt.mem_budget = parse_bytes(next()); user_mem = true; }
+        else if (a == "-t" || a == "--threads") { opt.threads = atoi(next()); user_threads = true; }
+        else if (a == "--threads-prefill") { opt.threads_prefill = atoi(next()); user_tp = true; }
+        else if (a == "--no-plan") no_plan = true;
         else if (a == "--io-threads") opt.io_threads = atoi(next());
-        else if (a == "--ctx") opt.ctx = atoi(next());
+        else if (a == "--ctx") { opt.ctx = atoi(next()); user_ctx = true; }
         else if (a == "--kv-f32") opt.kv_f32 = true;
         else if (a == "--chunk") opt.prefill_chunk = atoi(next());
         else if (a == "--prefetch-depth") opt.prefetch_depth = atoi(next());
@@ -245,6 +413,16 @@ int main(int argc, char** argv) {
         else die("unknown option %s (see --help)", a.c_str());
     }
     if (model.empty()) { fputs(kUsage, stderr); return 2; }
+
+    // Plan unless told not to. The --tokens test hook never plans: tests pin their settings.
+    Plan plan;
+    const bool planning = !no_plan && tokens_s.empty();
+    if (planning) {
+        const Footprint fp = Model::footprint(model);
+        plan = plan_for(machine_profile(model, true), fp, false);
+        apply_plan(plan, opt, user_threads, user_tp, user_mode, user_mem, user_ctx);
+    }
+    if (opt.prefetch_depth < 0) opt.prefetch_depth = 1;
 
     double t0 = now_s();
     Model m(model, opt);
@@ -278,6 +456,14 @@ int main(int argc, char** argv) {
     std::string tj = tok_path.empty() ? m.blob("tokenizer.json") : read_file(tok_path);
     if (tj.empty()) die("no tokenizer: this .mc5 has none embedded; pass --tokenizer tokenizer.json");
     tk.load_json(tj);
+    if (planning) {
+        if (!plan.tuned && !(user_threads && user_tp)) {
+            tune(m, tk, plan, true);
+            if (user_threads) m.set_threads(opt.threads, plan.threads_prefill);
+            if (user_tp) m.set_threads(plan.threads_decode, opt.threads_prefill);
+        }
+        fputs(plan.summary().c_str(), stderr);
+    }
 
     Session S(m, tk);
     S.smp.temp = temp; S.smp.top_p = top_p; S.smp.top_k = top_k; S.smp.rep_penalty = rep;

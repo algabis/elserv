@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <sstream>
 #include <thread>
 #include "common.h"
@@ -525,6 +526,8 @@ static void detect_vulkan(std::vector<GpuInfo>& out) {
                 props(devs[j], q);
                 dup = !memcmp(q + 8, p + 8, 8) && !strcmp((const char*)(q + 20), (const char*)(p + 20));
             }
+            for (auto& o : out)
+                if (o.api == "vulkan" && o.name == (const char*)(p + 20)) dup = true;
             if (dup) continue;
             GpuInfo g;
             g.api = "vulkan";
@@ -813,7 +816,12 @@ std::string MachineProfile::fingerprint() const {
     // FNV-1a over what should trigger a re-plan if it changes.
     std::string key = os + "|" + cpu.brand + "|" + cpu.features() + "|" + std::to_string(cpu.logical) + "|" +
                       std::to_string(cpu.perf_cores) + "|" + std::to_string(mem.total >> 30);
-    for (auto& g : gpus) key += "|" + g.api + ":" + g.name + ":" + std::to_string(g.vram_total >> 20) + ":" + g.driver;
+    // A sorted set: some systems list a device twice through different Vulkan drivers, and
+    // an integrated GPU's "VRAM" is a slice of RAM whose reported size can vary.
+    std::set<std::string> gs;
+    for (auto& g : gpus)
+        gs.insert(g.api + ":" + g.name + ":" + (g.integrated ? std::string("shared") : std::to_string(g.vram_total >> 30)) + ":" + g.driver);
+    for (auto& s : gs) key += "|" + s;
     uint64_t h = 1469598103934665603ull;
     for (unsigned char c : key) { h ^= c; h *= 1099511628211ull; }
     char b[20];

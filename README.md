@@ -28,6 +28,10 @@ llama.cpp Q4_K_M's 92.3% at the same size, and decode 2× faster (5.93 vs 2.96 t
 llama.cpp Q8_0 is still faster there (6.89 tok/s), because that CPU is compute-bound; closing
 that gap is what the roadmap below is for.
 
+On a laptop (Core 7 240H, 32 GB DDR5-5600, Windows 11), CPU only, with no flags: **24 tok/s
+decode** with the same 9.18 GB file. The planner keeps decode on the 6 performance cores, which it
+measured faster than all 16 threads (25.0 vs 22.4 tok/s), and runs prefill on 10.
+
 ## Quick start (Linux)
 
 ```console
@@ -36,9 +40,15 @@ $ python3 tools/minicpm5/convert.py MiniCPM5-15B-A2.5B minicpm5-q4.mc5 --experts
 $ make
 $ ./build/elserv -m minicpm5-q4.mc5 -p "Explain gated attention in two sentences."
 $ ./build/elserv -m minicpm5-q4.mc5 --mem 2G -i      # chat, experts streamed under a 2 GB budget
+$ ./build/elserv plan -m minicpm5-q4.mc5             # what it chose on this machine, and why
 ```
 
-`make test` runs the adapter's end-to-end suite (needs Python with torch, transformers ≥ 5.25,
+No flags are needed. The first run on a machine measures it (a few seconds) and times the real
+model at a few thread counts (about 15 s); both are cached. Every run then plans memory mode,
+context and threads from what is free at that moment. Any flag overrides just that choice.
+
+The converter needs only numpy (it reads safetensors itself, one tensor at a time, in ~1.4 GB of
+RAM). `make test` runs the adapter's end-to-end suite (needs Python with torch, transformers ≥ 5.25,
 safetensors, numpy).
 
 ## Quick start (Windows)
@@ -55,12 +65,14 @@ The test suite runs under Git Bash: `PYTHON=path/to/python bash tests/minicpm5/r
 ## Roadmap
 
 1. **Runtime CPU dispatch:** kernels chosen at startup (AVX2, AVX-VNNI, AVX-512, NEON) instead of at compile time.
-2. **Onboarding with zero configuration.** `elserv probe` (done) detects the machine (instruction sets,
-   performance vs efficiency cores, RAM, GPUs and free VRAM, PCIe link, disk) and times the
-   engine's own kernels on the model's real shapes. `elserv plan` feeds that into a cost model
-   of the adapter and picks where attention, the KV cache and every expert live, at which
-   precision, and with how many threads. The result is cached per machine and re-planned when
-   the hardware changes.
+2. **Onboarding with zero configuration** (CPU done). `elserv probe` detects the machine (instruction
+   sets, performance vs efficiency cores, RAM, GPUs and free VRAM, PCIe link, disk) and times the
+   engine's own kernels on the model's real shapes. `elserv plan` feeds that into a cost model of
+   the adapter (its Footprint) and picks memory mode, context and threads, then confirms the
+   thread counts by timing the real model, because micro-benchmarks miss what a token costs.
+   Measurements are cached per machine; placement is re-planned on every run from free memory.
+   GPU placement (attention, KV cache and hot experts in VRAM) is already in the cost model and
+   is applied once a GPU backend lands.
 3. **GPU backends**, chosen in this order: CUDA on NVIDIA, else Vulkan, else Metal, else CPU only.
    Attention, the trunk and the most-used experts go to the GPU; the rest run on the CPU at the
    same time.
