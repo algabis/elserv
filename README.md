@@ -100,12 +100,16 @@ timers cost two clock reads per op, under 0.1% of a decode step.
    GPU placement (attention, KV cache and hot experts in VRAM) is already in the cost model and
    is applied once a GPU backend lands.
 3. **GPU backends**, chosen in this order: CUDA on NVIDIA, else Vulkan, else Metal, else CPU only.
-   CUDA works (first version): the trunk, KV cache and as many experts as fit go to VRAM, the
-   other experts run on the CPU at the same time; no flags. Laptop RTX 5050 8 GB: decode 46-52
-   tok/s (CPU only: 21-24), prefill 147-156 tok/s ([results](docs/results/minicpm5-laptop-gpu-2026-12-05.md)).
-   Next: prefill entirely on the GPU (stream the CPU-side experts over PCIe in large batches;
-   llama.cpp does and prefills 5x faster), fewer CPU-GPU handoffs per token, an adaptive VRAM
-   expert cache, then Vulkan and Metal behind the same `src/core/gpu.h` interface.
+   CUDA works, with no flags: the trunk and KV cache live in VRAM, and the rest of VRAM is an
+   **adaptive expert cache** ([src/core/gpu_cache.h](src/core/gpu_cache.h)) that follows what the
+   router picks, so with 69% of experts resident ~96% of expert work runs on the GPU (a fixed
+   set, as `--n-cpu-moe`/`--fit` place them, serves 69%). Routing runs on the GPU; the CPU
+   computes only the cache misses, and a decode step is one CUDA graph. Laptop RTX 5050 8 GB,
+   same context: **decode 78 / 73 tok/s (short / 947-token prompt) vs llama.cpp `--fit` 57 /
+   60** ([results](docs/results/minicpm5-laptop-gpu-cache-2026-12-05.md)). Prefill is still
+   ~150 tok/s against llama.cpp's 773 on long prompts.
+   Next: prefill on the GPU in large batches (streaming the non-resident experts over PCIe),
+   MoE models larger than VRAM (Qwen3.6-35B-A3B), then Vulkan and Metal behind `src/core/gpu.h`.
 4. **Model-aware compression.** 8-bit trunk, router kept at full precision, routed experts at
    4 bits with expert-balanced calibration, GPTQ-style rounding and a Hadamard rotation, plus
    per-expert bit allocation by usage and sensitivity.

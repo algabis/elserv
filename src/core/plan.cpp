@@ -146,19 +146,23 @@ Plan make_plan(const MachineProfile& m, const Footprint& f) {
         const double dense = f.dense_bytes_per_token;
         if (vram > dense + kv) {
             const int hot = (int)std::min<double>(f.experts_total, (vram - dense - kv) / f.expert_bytes);
-            const double cover = (double)hot / std::max(1, f.experts_total);  // uniform: conservative
-            const double cpu_bytes = (1 - cover) * expert_bytes_tok;
-            const double gpu_bw = (g.vram_gbs_spec > 0 ? g.vram_gbs_spec : 200) * GB * 0.6;
-            // Per MoE layer the trunk runs first, then the CPU's experts alongside the GPU's,
-            // then a handoff back (measured ~0.2 ms on a laptop under Windows).
-            const double t_trunk = dense / gpu_bw;
-            const double t_experts = std::max(cpu_bytes / bw, cover * expert_bytes_tok / gpu_bw);
-            const double t_sync = 0.2e-3 * f.moe_layers;
+            const double cover = (double)hot / std::max(1, f.experts_total);
+            // The VRAM expert cache follows the router: share of expert work it serves at a
+            // given share of experts resident, measured on MiniCPM5 routing traces (decode).
+            static const double kx[] = {0, 0.25, 0.5, 0.69, 1}, ky[] = {0, 0.73, 0.93, 0.97, 1};
+            double hit = 1;
+            for (int i = 1; i < 5; i++)
+                if (cover <= kx[i]) { hit = ky[i - 1] + (ky[i] - ky[i - 1]) * (cover - kx[i - 1]) / (kx[i] - kx[i - 1]); break; }
+            const double gpu_bw = (g.vram_gbs_spec > 0 ? g.vram_gbs_spec : 200) * GB * 0.45;  // measured: ~half (many small kernels)
+            // The GPU reads the trunk and the cached experts; the misses run on the CPU while
+            // the GPU waits for them (the layer cannot finish without them).
+            const double t = (dense + hit * expert_bytes_tok) / gpu_bw + (1 - hit) * expert_bytes_tok / bw;
             const bool built = g.api == gpu::api();
             p.notes.push_back(fmt("%s %s (%s free): attention, shared experts and output head (%s) plus %d experts "
-                                  "(%.0f%%) in VRAM; predicted ~%.0f tok/s. %s",
+                                  "(%.0f%%) in VRAM, serving ~%.0f%% of expert work (adaptive cache); predicted "
+                                  "~%.0f tok/s. %s",
                                   g.api.c_str(), g.name.c_str(), human_bytes((double)g.vram_free).c_str(),
-                                  human_bytes(dense).c_str(), hot, 100 * cover, 1.0 / (t_trunk + t_experts + t_sync),
+                                  human_bytes(dense).c_str(), hot, 100 * cover, 100 * hit, 1.0 / t,
                                   built ? "Applied at load (--gpu off for CPU only)."
                                         : ("Needs the " + g.api + " backend; this build has none.").c_str()));
         } else {

@@ -59,7 +59,7 @@ public:
     // Offer keys that just ran on the CPU for promotion. Call after the GPU work that may read
     // the current residents has been queued: an eviction waits for that work.
     void admit(const int* keys, int n);
-    // Make the uploads admitted so far visible (waits for any still copying). Once per step.
+    // Once per step: uploads admitted two steps ago become visible (waiting if still copying).
     void poll();
 
     const Stats& stats() const { return st_; }
@@ -68,6 +68,7 @@ public:
 private:
     struct Job {
         int key = -1, slot = -1;
+        int64_t round = 0;  // poll() count when admitted
         uint8_t* staging = nullptr;  // pinned
         gpu::Event *after = nullptr, *done = nullptr;
         std::atomic<int> state{0};  // 0 free, 1 queued, 2 copying
@@ -84,6 +85,7 @@ private:
     std::vector<void*> blocks_;
     int resident_ = 0;
     uint64_t since_decay_ = 0, decay_every_ = 4096;
+    int64_t round_ = 0;
 
     std::vector<Job> jobs_;
     std::deque<int> queue_;

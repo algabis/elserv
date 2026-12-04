@@ -7,7 +7,7 @@
 
 namespace elserv {
 
-static constexpr int kJobs = 16;  // uploads in flight at most (~28 MB of PCIe for 1.8 MB experts)
+static constexpr int kJobs = 32;  // uploads in flight at most (~57 MB of PCIe for 1.8 MB experts)
 
 GpuExpertCache::GpuExpertCache(int nkeys, const Source& src)
     : nkeys_(nkeys), src_(src), ptr_(nkeys, nullptr), score_(nkeys, 0.f), key_slot_(nkeys, -1), jobs_(kJobs) {
@@ -114,6 +114,7 @@ void GpuExpertCache::admit(const int* keys, int n) {
         Job& j = jobs_[jb];
         j.key = key;
         j.slot = victim;
+        j.round = round_;
         gpu::record(j.after);
         j.state.store(1, std::memory_order_release);
         {
@@ -126,11 +127,11 @@ void GpuExpertCache::admit(const int* keys, int n) {
 }
 
 void GpuExpertCache::poll() {
-    // Every upload admitted before this call becomes visible now (waiting for it if needed:
-    // it has had a whole step), so which experts run where depends only on the routing
-    // history, never on timing: runs repeat exactly.
+    // Uploads admitted two or more polls ago become visible now (waiting if one is somehow
+    // still copying: it has had a whole step), the newer ones next time. Which experts run
+    // where then depends only on the routing history, never on timing: runs repeat exactly.
     for (Job& j : jobs_) {
-        if (j.state.load(std::memory_order_acquire) == 0) continue;
+        if (j.state.load(std::memory_order_acquire) == 0 || j.round > round_ - 2) continue;
         while (j.state.load(std::memory_order_acquire) != 2) std::this_thread::yield();
         if (!gpu::query(j.done)) {
             ELSERV_TIMED("op.gpu.cache_wait", 0);
@@ -142,6 +143,7 @@ void GpuExpertCache::poll() {
         st_.completed++;
         j.state.store(0, std::memory_order_release);
     }
+    round_++;
 }
 
 void GpuExpertCache::worker() {

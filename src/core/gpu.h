@@ -119,8 +119,9 @@ void rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, i
 // (nh query heads, kvh kv heads). Query h of token t at qg + t*qw + h*qstride; if
 // gate_off >= 0 the output is multiplied by sigmoid(qg[... + gate_off + d]). Output:
 // out[t*nh*D + h*D + d].
+// If q: also out's 8-bit copy (as rmsnorm).
 void attention(const float* qg, int qw, int qstride, int gate_off, const uint16_t* kc, const uint16_t* vc, int layer,
-               int ctx, int nh, int kvh, int D, int T, int pos, float* out);
+               int ctx, int nh, int kvh, int D, int T, int pos, float* out, void* q = nullptr);
 
 // out[t][j] = sum over the items of token t of w[i] * y[i*ldy + j], items listed per token
 // as tok_first[t]..tok_first[t+1]-1 in ascending order (fixed sum order). out is n wide.
@@ -132,15 +133,27 @@ void weighted_sum(const float* y, int ldy, const float* w, const int* tok_first,
 // Per token: s = sigmoid(logit), selection by s + bias (optionally group-limited: the
 // topk_group groups with the largest sum of their top two), the K best in ascending expert
 // id, weights s (normalised to sum 1 if norm), times scale. Ties go to the lower id.
+// If pub: also writes ids, w and x (T rows of xn floats from xsrc) to host-mapped memory and,
+// once all of it is out, sets *flag = v (like signal()).
+struct RoutePublish {
+    int* ids;
+    float* w;
+    float* x;
+    const float* xsrc;
+    int xn;
+    uint32_t* flag;
+    uint32_t v;
+};
 void moe_route(const float* logits, const float* bias, int T, int E, int K, int n_group, int topk_group, bool norm,
-               float scale, int* ids, float* w);
+               float scale, int* ids, float* w, const RoutePublish* pub = nullptr);
 
 // Routed experts whose weights are in VRAM, located through a device table: item i is
 // token i/K with expert ids[i] at table[base + ids[i]] (gate|up rows 2*MI x Hd, then down
 // rows Hd x MI at +gu_bytes), or nullptr when not resident (skipped: the host computes it).
 // out[t] += sum over resident k, in ascending k, of w[i] * down(silu(gate x) * up x).
 // eg, eh, ey: scratch of T*K*2*MI, T*K*MI, T*K*Hd floats.
-// Xq: X's 8-bit copy if the caller has it (else made here).
+// Xq: X's 8-bit copy if the caller has it (else made here). out == nullptr: the weighted sum is
+// left to wait_combine_add.
 void moe_experts(DType t, const void* const* table, int base, const int* ids, const float* w, int T, int K,
                  const float* X, const void* Xq, int Hd, int MI, size_t gu_bytes, float* eg, float* eh, float* ey,
                  float* out);
@@ -151,6 +164,10 @@ void moe_experts(DType t, const void* const* table, int base, const int* ids, co
 // host set *skip != 0.
 void signal(uint32_t* flag, uint32_t v);
 void wait_add(const uint32_t* flag, uint32_t v, const uint32_t* skip, const float* src, float* y, size_t n);
+// The same, adding first the weighted sum moe_experts(out = nullptr) left in ey (T x Hd out).
+void wait_combine_add(const uint32_t* flag, uint32_t v, const uint32_t* skip, const float* src, float* y, int T,
+                      int Hd, const float* ey, const float* w, const int* ids, int K, const void* const* table,
+                      int base);
 
 // ---- graphs: a step's work captured once and replayed with one launch
 //

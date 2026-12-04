@@ -435,7 +435,7 @@ __global__ void k_attention_split(const float* __restrict__ qg, int qstride, con
 
 template <int D>
 __global__ void k_attn_combine(const float* __restrict__ part, int S, const float* __restrict__ qg, int qstride,
-                               int gate_off, float* __restrict__ out) {
+                               int gate_off, float* __restrict__ out, BQ8* __restrict__ q) {
     const int h = blockIdx.x, d = threadIdx.x;
     const float* p = part + (size_t)h * S * (D + 2);
     float M = -INFINITY;
@@ -452,6 +452,7 @@ __global__ void k_attn_combine(const float* __restrict__ part, int S, const floa
     o /= L;
     if (gate_off >= 0) o *= 1.f / (1.f + __expf(-qg[(size_t)h * qstride + gate_off + d]));
     out[(size_t)h * D + d] = o;
+    if (q) quant_warp(o, q + (size_t)h * (D / 32) + (d >> 5), d & 31);  // the 8-bit copy for o_proj
 }
 
 float* g_attn_part = nullptr;
@@ -471,8 +472,20 @@ __global__ void k_weighted_sum(const float* __restrict__ y, int ldy, const float
 unsigned nblk(size_t n, int b) { return (unsigned)((n + b - 1) / b); }
 
 // One block per token, one thread per expert (E <= 1024).
+struct RoutePub {  // where k_moe_route also writes for the host (host-mapped), or flag == nullptr
+    int* ids = nullptr;
+    float* w = nullptr;
+    float* x = nullptr;
+    const float* xsrc = nullptr;
+    int xn = 0;
+    uint32_t* flag = nullptr;
+    uint32_t* count = nullptr;  // device: blocks done, for the last one to raise the flag
+    uint32_t v = 0;
+};
+
 __global__ void k_moe_route(const float* __restrict__ logits, const float* __restrict__ bias, int E, int K, int n_group,
-                            int topk_group, int norm, float scale, int* __restrict__ ids, float* __restrict__ w) {
+                            int topk_group, int norm, float scale, int* __restrict__ ids, float* __restrict__ w,
+                            RoutePub pub, const StepParams* dp) {
     extern __shared__ float sh[];
     float* s = sh;           // E: sigmoid
     float* choice = sh + E;  // E: selection score
@@ -547,6 +560,23 @@ __global__ void k_moe_route(const float* __restrict__ logits, const float* __res
             if (norm) v /= (sum + 1e-20f);
             ids[(size_t)t * K + k] = sel[k];
             w[(size_t)t * K + k] = v * scale;
+            if (pub.flag) {
+                pub.ids[(size_t)t * K + k] = sel[k];
+                pub.w[(size_t)t * K + k] = v * scale;
+            }
+        }
+    }
+    if (!pub.flag) return;
+    for (int i = e; i < pub.xn; i += blockDim.x) pub.x[(size_t)t * pub.xn + i] = pub.xsrc[(size_t)t * pub.xn + i];
+    __threadfence_system();  // this block's writes reach the host before the flag
+    __syncthreads();
+    if (e == 0) {
+        const uint32_t done = atomicAdd(pub.count, 1u) + 1;
+        if (done == gridDim.x) {  // the last block: everything is out
+            *pub.count = 0;
+            __threadfence_system();
+            *(volatile uint32_t*)pub.flag = dp ? dp->seq : pub.v;
+            __threadfence_system();
         }
     }
 }
@@ -571,19 +601,37 @@ __global__ void k_signal(uint32_t* flag, uint32_t v, const StepParams* dp) {
     __threadfence_system();
 }
 
+struct Combine {  // the GPU experts' weighted sum, added first (tab == nullptr: none)
+    const float* ey = nullptr;
+    const float* w = nullptr;
+    const int* ids = nullptr;
+    const void* const* tab = nullptr;
+    int base = 0, K = 0, hd = 0;
+};
+
 __global__ void k_wait_add(const uint32_t* flag, uint32_t v, const uint32_t* skip, const float* src, float* y,
-                           size_t n, const StepParams* dp) {
+                           size_t n, const StepParams* dp, Combine cb) {
     __shared__ int go;
     if (dp) v = dp->seq;
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    float acc = 0.f;
+    if (cb.tab && i < n) {  // fixed order: ascending k over resident experts
+        const int t = (int)(i / cb.hd), j = (int)(i % cb.hd);
+        for (int k = 0; k < cb.K; k++) {
+            const int a = t * cb.K + k;
+            if (cb.tab[cb.base + cb.ids[a]]) acc += cb.w[a] * cb.ey[(size_t)a * cb.hd + j];
+        }
+    }
     if (threadIdx.x == 0) {
         while (*(volatile const uint32_t*)flag != v) __nanosleep(200);
         __threadfence_system();
         go = *(volatile const uint32_t*)skip == 0;
     }
     __syncthreads();
-    if (!go) return;
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] += ((volatile const float*)src)[i];
+    if (i >= n) return;
+    float o = y[i] + acc;
+    if (go) o += ((volatile const float*)src)[i];
+    y[i] = o;
 }
 
 }  // namespace
@@ -857,6 +905,7 @@ __global__ void k_mmvq(MvArgs A, size_t rb, int rows, int nb, const BQ8* __restr
 }
 
 static BQ8* g_q8 = nullptr;
+static uint32_t* g_route_count = nullptr;  // moe_route: blocks done, for the last to raise the flag
 static size_t g_q8_n = 0;
 static BQ8* q8_scratch(size_t nblocks) {
     // Allocating while queued work runs can stall until the GPU idles (WDDM), and a step's
@@ -996,7 +1045,7 @@ void rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, i
 }
 
 void attention(const float* qg, int qw, int qstride, int gate_off, const uint16_t* kc, const uint16_t* vc, int layer,
-               int ctx, int nh, int kvh, int D, int T, int pos, float* out) {
+               int ctx, int nh, int kvh, int D, int T, int pos, float* out, void* q) {
     Prof pr("attention", (double)T * kvh * (pos + (T + 1) / 2.0) * D * 4);
     const int n = pos + 1;
     static const int split_min = getenv("ELSERV_GPU_ATTN_SPLIT_MIN") ? atoi(getenv("ELSERV_GPU_ATTN_SPLIT_MIN")) : 512;
@@ -1013,15 +1062,15 @@ void attention(const float* qg, int qw, int qstride, int gate_off, const uint16_
         switch (D) {
             case 64:
                 k_attention_split<64><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part, dp, per_split);
-                k_attn_combine<64><<<nh, 64, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out);
+                k_attn_combine<64><<<nh, 64, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out, (BQ8*)q);
                 break;
             case 128:
                 k_attention_split<128><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part, dp, per_split);
-                k_attn_combine<128><<<nh, 128, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out);
+                k_attn_combine<128><<<nh, 128, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out, (BQ8*)q);
                 break;
             case 256:
                 k_attention_split<256><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part, dp, per_split);
-                k_attn_combine<256><<<nh, 256, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out);
+                k_attn_combine<256><<<nh, 256, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out, (BQ8*)q);
                 break;
             default: die("gpu attention: head_dim %d not implemented (64, 128, 256)", D);
         }
@@ -1037,6 +1086,7 @@ void attention(const float* qg, int qw, int qstride, int gate_off, const uint16_
         default: die("gpu attention: head_dim %d not implemented (64, 128, 256)", D);
     }
     CKL();
+    if (q) quant_q8(out, nh * D, T, nh * D, (BQ8*)q);
 }
 
 void weighted_sum(const float* y, int ldy, const float* w, const int* tok_first, int T, int n, float* out,
@@ -1047,6 +1097,10 @@ void weighted_sum(const float* y, int ldy, const float* w, const int* tok_first,
 }
 
 void reserve_scratch(size_t act_values, int heads, int head_dim) {
+    if (!g_route_count) {
+        CK(cudaMalloc(&g_route_count, sizeof(uint32_t)));
+        CK(cudaMemset(g_route_count, 0, sizeof(uint32_t)));
+    }
     const size_t nb = act_values / 32 + 64;
     if (nb > g_q8_n) {
         if (g_q8) cudaFree(g_q8);
@@ -1061,18 +1115,31 @@ void reserve_scratch(size_t act_values, int heads, int head_dim) {
     }
 }
 void moe_route(const float* logits, const float* bias, int T, int E, int K, int n_group, int topk_group, bool norm,
-               float scale, int* ids, float* w) {
+               float scale, int* ids, float* w, const RoutePublish* pub) {
     if (E > 1024 || K > 64 || n_group > 64) die("gpu moe_route: %d experts, top %d, %d groups unsupported", E, K, n_group);
     Prof pr("moe_route", 0);
-    const int th = (E + 31) / 32 * 32;
+    const int th = std::max(128, (E + 31) / 32 * 32);
+    RoutePub p;
+    if (pub) {
+        if (!g_route_count) die("gpu moe_route: publishing needs reserve_scratch first");
+        p.ids = pub->ids;
+        p.w = pub->w;
+        p.x = pub->x;
+        p.xsrc = pub->xsrc;
+        p.xn = pub->xn;
+        p.flag = pub->flag;
+        p.v = pub->v;
+        p.count = g_route_count;
+    }
     k_moe_route<<<T, th, 2 * E * sizeof(float), g_stream>>>(logits, bias, E, K, n_group, topk_group, norm ? 1 : 0, scale,
-                                                         ids, w);
+                                                         ids, w, p, dpm());
     CKL();
 }
 
 void moe_experts(DType t, const void* const* table, int base, const int* ids, const float* w, int T, int K,
                  const float* X, const void* Xq, int Hd, int MI, size_t gu_bytes, float* eg, float* eh, float* ey,
                  float* out) {
+    // out == nullptr: leave ey for wait_combine_add
     if (t != DType::Q4_0 && t != DType::Q8_0) die("gpu moe_experts: expert type %s unsupported", dtype_name(t));
     const int A = T * K;
     const size_t rbh = rbytes(t, Hd), rbi = rbytes(t, MI);
@@ -1101,6 +1168,7 @@ void moe_experts(DType t, const void* const* table, int base, const int* ids, co
         if (t == DType::Q4_0) mmvq_a<(int)DType::Q4_0>(a, rbi, Hd, MI, Q, A, ey, Hd, false);
         else mmvq_a<(int)DType::Q8_0>(a, rbi, Hd, MI, Q, A, ey, Hd, false);
     }
+    if (!out) return;
     Prof pr("combine", 0);
     k_moe_combine<<<dim3(nblk(Hd, 256), T), 256, 0, g_stream>>>(ey, w, ids, table, base, K, Hd, out);
     CKL();
@@ -1110,9 +1178,26 @@ void signal(uint32_t* flag, uint32_t v) {
     k_signal<<<1, 1, 0, g_stream>>>(flag, v, dpm());
     CKL();
 }
+void wait_combine_add(const uint32_t* flag, uint32_t v, const uint32_t* skip, const float* src, float* y, int T,
+                      int Hd, const float* ey, const float* w, const int* ids, int K, const void* const* table,
+                      int base) {
+    Prof pr("wait_add", 0);
+    Combine cb;
+    cb.ey = ey;
+    cb.w = w;
+    cb.ids = ids;
+    cb.tab = table;
+    cb.base = base;
+    cb.K = K;
+    cb.hd = Hd;
+    const size_t n = (size_t)T * Hd;
+    k_wait_add<<<nblk(n, 256), 256, 0, g_stream>>>(flag, v, skip, src, y, n, dpm(), cb);
+    CKL();
+}
+
 void wait_add(const uint32_t* flag, uint32_t v, const uint32_t* skip, const float* src, float* y, size_t n) {
     Prof pr("wait_add", 0);
-    k_wait_add<<<nblk(n, 256), 256, 0, g_stream>>>(flag, v, skip, src, y, n, dpm());
+    k_wait_add<<<nblk(n, 256), 256, 0, g_stream>>>(flag, v, skip, src, y, n, dpm(), Combine{});
     CKL();
 }
 
@@ -1140,6 +1225,7 @@ Graph* capture_end() {
     Graph* g = new Graph;
     CK(cudaGraphInstantiate(&g->exec, gr, 0));
     cudaGraphDestroy(gr);
+    CK(cudaGraphUpload(g->exec, g_stream));  // device-side setup now, not in the first launch
     return g;
 }
 void graph_launch(Graph* g) { CK(cudaGraphLaunch(g->exec, g_stream)); }

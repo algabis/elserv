@@ -141,6 +141,7 @@ void Model::gpu_load() {
     g_ids_ = (int*)dalloc((size_t)A * sizeof(int));
     g_xq_ = dalloc(gpu::q8_bytes(T, Hd));
     g_hq_ = dalloc(gpu::q8_bytes(T, maxI));
+    g_aq_ = dalloc(gpu::q8_bytes(1, nh * D));
     g_qkv_ = f((size_t)qgw0 + 2 * kvh * D);
     g_w_ = f((size_t)A);
     const int n_moe = (int)moe_layers(), nkeys = n_moe * E;
@@ -150,9 +151,9 @@ void Model::gpu_load() {
     p_logits_ = (float*)gpu::host_alloc((size_t)T * g.vocab * 4);
     p_rope_ = (float*)gpu::host_alloc((size_t)T * D * 4);
     p_table_ = (const void**)gpu::host_alloc((size_t)nkeys * sizeof(void*));
-    p_lxn_ = (float*)gpu::host_alloc((size_t)n_moe * T * Hd * 4);
-    p_lids_ = (int*)gpu::host_alloc((size_t)n_moe * A * 4);
-    p_lw_ = (float*)gpu::host_alloc((size_t)n_moe * A * 4);
+    p_lxn_ = (float*)gpu::host_alloc_mapped((size_t)n_moe * T * Hd * 4);
+    p_lids_ = (int*)gpu::host_alloc_mapped((size_t)n_moe * A * 4);
+    p_lw_ = (float*)gpu::host_alloc_mapped((size_t)n_moe * A * 4);
     m_mo_ = (float*)gpu::host_alloc_mapped((size_t)n_moe * T * Hd * 4);
     m_flags_ = (uint32_t*)gpu::host_alloc_mapped((size_t)3 * n_moe * 4);
     memset(m_flags_, 0, (size_t)3 * n_moe * 4);
@@ -311,8 +312,10 @@ void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool a
                     gpu::matvec(y.v.t, G.v, kvw, Hd, g_xn_, Hd, T, vb, kvw);
                 }
                 gpu::rope_kv(qg, qgw, 2 * D, nh, kb, vb, kvh, D, T, p0, g_cs_, g_sn_, g_kc_, g_vc_, l, opt_.ctx);
-                gpu::attention(qg, qgw, 2 * D, D, g_kc_, g_vc_, l, opt_.ctx, nh, kvh, D, T, p0, g_att_);
-                gpu::matvec(y.o.t, G.o, Hd, nh * D, g_att_, nh * D, T, g_h_, Hd, true);
+                const bool oq = dq && dtype_quantized(y.o.t);
+                gpu::attention(qg, qgw, 2 * D, D, g_kc_, g_vc_, l, opt_.ctx, nh, kvh, D, T, p0, g_att_, oq ? g_aq_ : nullptr);
+                if (oq) gpu::matvec_q(y.o.t, G.o, Hd, nh * D, g_aq_, g_h_, true);
+                else gpu::matvec(y.o.t, G.o, Hd, nh * D, g_att_, nh * D, T, g_h_, Hd, true);
                 gpu::rmsnorm(g_h_, G.post_norm, g_xn_, T, Hd, g.eps, dq ? g_xq_ : nullptr);
                 if (!g.moe[l]) {
                     gpu::label("dense");
@@ -333,12 +336,11 @@ void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool a
                 while (serve && served < m - ahead) gpu_service(served++, seq, T, true);
                 gpu::label("router");
                 gpu::matvec(DType::F32, G.router, E, Hd, g_xn_, Hd, T, g_rlog_, E);
+                // routing, and what the host needs for the misses, straight into host memory
+                gpu::RoutePublish pub{p_lids_ + (size_t)m * A, p_lw_ + (size_t)m * A, p_lxn_ + (size_t)m * Tmax_ * Hd,
+                                      g_xn_, Hd, m_flags_ + m, seq};
                 gpu::moe_route(g_rlog_, G.bias, T, E, K, g.n_group, g.topk_group, g.norm_topk, g.routed_scale, g_ids_,
-                               g_w_);
-                gpu::d2h(p_lids_ + (size_t)m * A, g_ids_, (size_t)T * K * 4);
-                gpu::d2h(p_lw_ + (size_t)m * A, g_w_, (size_t)T * K * 4);
-                gpu::d2h(p_lxn_ + (size_t)m * Tmax_ * Hd, g_xn_, (size_t)T * Hd * 4);
-                gpu::signal(m_flags_ + m, seq);
+                               g_w_, &pub);
                 gpu::label("shared");
                 if (dq && G.sh_gu && dtype_quantized(y.sh_down.t)) {
                     gpu::matvec_q(y.sh_gate.t, G.sh_gate, 2 * shI, Hd, g_xq_, g_g_);
@@ -352,10 +354,16 @@ void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool a
                 }
                 gpu::label("experts");
                 if (gcache_) gpu::moe_experts(expert_t_, g_table_, m * E, g_ids_, g_w_, T, K, g_xn_, dq ? g_xq_ : nullptr, Hd, MI,
-                                 expert_gu_bytes_, g_eg_, g_eh_, g_ey_, g_h_);
+                                 expert_gu_bytes_, g_eg_, g_eh_, g_ey_, nullptr);
+                // h += GPU experts' sum, then (once the host has it) the CPU's part
                 gpu::label("cpu_part");
-                gpu::wait_add(m_flags_ + n_moe + m, seq, m_flags_ + 2 * n_moe + m, m_mo_ + (size_t)m * Tmax_ * Hd, g_h_,
-                              (size_t)T * Hd);
+                if (gcache_)
+                    gpu::wait_combine_add(m_flags_ + n_moe + m, seq, m_flags_ + 2 * n_moe + m,
+                                          m_mo_ + (size_t)m * Tmax_ * Hd, g_h_, T, Hd, g_ey_, g_w_, g_ids_, K, g_table_,
+                                          m * E);
+                else
+                    gpu::wait_add(m_flags_ + n_moe + m, seq, m_flags_ + 2 * n_moe + m, m_mo_ + (size_t)m * Tmax_ * Hd,
+                                  g_h_, (size_t)T * Hd);
                 gpu::flush();
             }
             // serve whatever routing has arrived, between launches

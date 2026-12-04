@@ -58,9 +58,11 @@ void add(float*, const float*, const float*, size_t) { none(); }
 void rope_kv(float*, int, int, int, float*, const float*, int, int, int, int, const float*, const float*, uint16_t*,
              uint16_t*, int, int) { none(); }
 void attention(const float*, int, int, int, const uint16_t*, const uint16_t*, int, int, int, int, int, int, int,
-               float*) { none(); }
+               float*, void*) { none(); }
 void weighted_sum(const float*, int, const float*, const int*, int, int, float*, bool) { none(); }
-void moe_route(const float*, const float*, int, int, int, int, int, bool, float, int*, float*) { none(); }
+void moe_route(const float*, const float*, int, int, int, int, int, bool, float, int*, float*, const RoutePublish*) { none(); }
+void wait_combine_add(const uint32_t*, uint32_t, const uint32_t*, const float*, float*, int, int, const float*,
+                      const float*, const int*, int, const void* const*, int) { none(); }
 void moe_experts(DType, const void* const*, int, const int*, const float*, int, int, const float*, const void*, int,
                  int, size_t, float*, float*, float*, float*) { none(); }
 void signal(uint32_t*, uint32_t) { none(); }

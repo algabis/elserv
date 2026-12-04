@@ -219,7 +219,7 @@ class Model {
     float *g_g_ = nullptr, *g_u_ = nullptr, *g_hh_ = nullptr, *g_mo_ = nullptr, *g_rlog_ = nullptr;
     float *g_logits_ = nullptr, *g_cs_ = nullptr, *g_sn_ = nullptr;
     float *g_eg_ = nullptr, *g_eh_ = nullptr, *g_ey_ = nullptr;  // GPU experts: gate|up, h, y
-    void *g_xq_ = nullptr, *g_hq_ = nullptr;  // 8-bit copies of xn / h for the decode matvecs
+    void *g_xq_ = nullptr, *g_hq_ = nullptr, *g_aq_ = nullptr;  // 8-bit copies of xn / h for the decode matvecs
     float* g_qkv_ = nullptr;                 // decode: q|gate, k, v of one token
     int* g_ids_ = nullptr;           // routing on the GPU: T x K expert ids and weights
     float* g_w_ = nullptr;

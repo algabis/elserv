@@ -25,4 +25,4 @@ Commands:
 - `llama.cpp CUDA (--fit auto)`: `D:\tools\llama.cpp\b12992\cuda\llama-completion.exe -m D:/models/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf -f D:\projects\MC5-engine\tools\bench\prompt_long.txt -n 128 --temp 0 --ignore-eos -no-cnv --no-display-prompt -c 4096`
 - `llama.cpp CUDA (trunk on GPU, experts on CPU)`: `D:\tools\llama.cpp\b12992\cuda\llama-completion.exe -m D:/models/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf -f D:\projects\MC5-engine\tools\bench\prompt_long.txt -n 128 --temp 0 --ignore-eos -no-cnv --no-display-prompt -c 4096 -ngl 99 --cpu-moe`
 
-Raw runs: `minicpm5-laptop-gpu-elserv-2026-12-05.jsonl`, `minicpm5-laptop-gpu-llamacpp-2026-12-04.jsonl`
+Raw runs: `minicpm5-laptop-gpu-elserv-v1-2026-12-05.jsonl`, `minicpm5-laptop-gpu-llamacpp-2026-12-04.jsonl`
