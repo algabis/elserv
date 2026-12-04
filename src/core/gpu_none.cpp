@@ -23,6 +23,7 @@ void* alloc(size_t) { return nullptr; }
 void free(void*) {}
 void* host_alloc(size_t) { return nullptr; }
 void host_free(void*) {}
+void* host_alloc_mapped(size_t) { return nullptr; }
 void upload(void*, const void*, size_t) { none(); }
 void h2d(void*, const void*, size_t) { none(); }
 void d2h(void*, const void*, size_t) { none(); }
@@ -34,19 +35,36 @@ void record(Event*) { none(); }
 void wait(Event*) { none(); }
 void sync() {}
 void flush() {}
+void upload_side(void*, const void*, size_t, Event*, Event*) { none(); }
+bool query(Event*) { return true; }
+void sync_side() {}
 void profile(bool) {}
+void reserve_scratch(size_t, int, int) {}
+struct Graph {};
+void set_step(int, uint32_t) { none(); }
+void capture_begin() { none(); }
+Graph* capture_end() { none(); }
+void graph_launch(Graph*) { none(); }
+void graph_destroy(Graph*) {}
 bool profiling() { return false; }
 void label(const char*) {}
-void rmsnorm(const float*, const float*, float*, int, int, float) { none(); }
+void rmsnorm(const float*, const float*, float*, int, int, float, void*) { none(); }
+void matvec_q(DType, const void*, int, int, const void*, float*, bool) { none(); }
+size_t q8_bytes(int, int) { return 0; }
 void matvec(DType, const void*, int, int, const float*, int, int, float*, int, bool) { none(); }
-void matvec_batched(DType, const void* const*, int, int, const float*, int, const int*, int, float*, int) { none(); }
-void silu_mul(const float*, const float*, int, float*, int, int) { none(); }
+void matvec_batched(DType, const void* const*, int, int, const float*, int, int, const int*, int, float*, int) { none(); }
+void silu_mul(const float*, const float*, int, float*, int, int, void*) { none(); }
 void add(float*, const float*, const float*, size_t) { none(); }
 void rope_kv(float*, int, int, int, float*, const float*, int, int, int, int, const float*, const float*, uint16_t*,
              uint16_t*, int, int) { none(); }
 void attention(const float*, int, int, int, const uint16_t*, const uint16_t*, int, int, int, int, int, int, int,
                float*) { none(); }
 void weighted_sum(const float*, int, const float*, const int*, int, int, float*, bool) { none(); }
+void moe_route(const float*, const float*, int, int, int, int, int, bool, float, int*, float*) { none(); }
+void moe_experts(DType, const void* const*, int, const int*, const float*, int, int, const float*, const void*, int,
+                 int, size_t, float*, float*, float*, float*) { none(); }
+void signal(uint32_t*, uint32_t) { none(); }
+void wait_add(const uint32_t*, uint32_t, const uint32_t*, const float*, float*, size_t) { none(); }
 
 }  // namespace gpu
 }  // namespace elserv

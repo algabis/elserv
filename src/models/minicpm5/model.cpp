@@ -64,7 +64,14 @@ void Model::publish_diag() const {
         diag::gauge("gpu.vram_experts_bytes", g_expert_bytes_);
         diag::gauge("gpu.vram_scratch_bytes", g_scratch_bytes_);
         diag::gauge("gpu.vram_used_bytes", gpu::vram_used_by_us());
-        diag::gauge("gpu.experts_resident", g_expert_count_);
+        if (gcache_) {
+            const auto& cs = gcache_->stats();
+            diag::gauge("gpu.experts_slots", gcache_->slots());
+            diag::gauge("gpu.experts_resident", gcache_->resident());
+            diag::gauge("gpu.cache_uploads", (double)cs.completed);
+            diag::gauge("gpu.cache_rejected", (double)cs.rejected);
+            diag::gauge("gpu.cache_busy", (double)cs.busy);
+        }
         const double runs = (double)(rs_.gpu_expert_runs + rs_.cpu_expert_runs);
         if (runs > 0) diag::gauge("gpu.expert_share", rs_.gpu_expert_runs / runs);
     }
@@ -122,10 +129,12 @@ Footprint Model::footprint(const std::string& path) {
 Model::~Model() {
     if (gpu_) {
         gpu::sync();
+        gpu::graph_destroy(g_graph_);
+        gcache_.reset();
         for (void* p : g_allocs_) gpu::free(p);
-        gpu::host_free(p_xn_); gpu::host_free(p_rlog_); gpu::host_free(p_mo_); gpu::host_free(p_logits_);
-        gpu::host_free(p_rope_); gpu::host_free(p_elist_);
-        gpu::event_destroy(g_ev_);
+        gpu::host_free(p_xn_); gpu::host_free(p_logits_); gpu::host_free(p_rope_); gpu::host_free(p_table_);
+        gpu::host_free(p_lxn_); gpu::host_free(p_lids_); gpu::host_free(p_lw_);
+        gpu::host_free(m_mo_); gpu::host_free(m_flags_);
     }
     store_.reset();
     if (trace_) fclose(trace_);
@@ -347,7 +356,7 @@ std::string Model::describe() const {
     if (gpu_) {
         char gb[256];
         snprintf(gb, sizeof gb, "\ngpu: %s %s | trunk + KV cache + %d of %d routed experts in VRAM (%s)", gpu::api(),
-                 gpu_info_.name.c_str(), g_expert_count_, (int)(moe_layers() * cfg_.n_experts),
+                 gpu_info_.name.c_str(), gcache_ ? gcache_->slots() : 0, (int)(moe_layers() * cfg_.n_experts),
                  human_bytes(gpu::vram_used_by_us()).c_str());
         r += gb;
     }
@@ -631,14 +640,15 @@ void Model::router_logits(int l, int T) {
     });
 }
 
-void Model::moe_routed(int l, int T) {
+void Model::moe_routed(int l, int T, bool routed) {
     const Config& g = cfg_;
     const Layer& y = L_[l];
     const int Hd = g.hidden, E = g.n_experts, K = g.topk, MI = g.moe_inter;
     const bool q = dtype_quantized(expert_t_);
     {
         ELSERV_TIMED("op.moe.route", 0);
-        for (int t = 0; t < T; t++) route(l, &rlog_[(size_t)t * E], &ridx_[(size_t)t * K], &rw_[(size_t)t * K]);
+        if (!routed)
+            for (int t = 0; t < T; t++) route(l, &rlog_[(size_t)t * E], &ridx_[(size_t)t * K], &rw_[(size_t)t * K]);
     }
     if (trace_ && T == 1) {  // record: uint16 moe layer, then K uint16 experts
         uint16_t rec[1 + 64];
@@ -675,14 +685,27 @@ void Model::moe_routed(int l, int T) {
     // Experts resident in VRAM run there (queued now, overlapping the CPU work below);
     // the rest run here. The GPU adds its part to the hidden state itself.
     std::vector<char> on_gpu(E, 0);
-    if (gpu_ && g_expert_count_ > 0) {
-        for (int e = 0; e < E; e++) on_gpu[e] = count[e] && g_expert_[(size_t)y.moe_idx * E + e] != nullptr;
-        gpu_routed_experts(l, T, on_gpu);
+    if (gpu_) {  // the GPU runs the experts the table it was given has (this step's snapshot)
+        const int base = y.moe_idx * E;
+        int served = 0;
+        for (int e = 0; e < E; e++)
+            if (count[e] && p_table_[base + e]) { on_gpu[e] = 1; served += count[e]; }
+        if (gcache_) {
+            std::vector<int> keys(T * K);
+            for (int i = 0; i < T * K; i++) keys[i] = base + ridx_[i];
+            gcache_->use(keys.data(), T * K, served);
+        }
     }
     std::vector<int> U;
     for (int e = 0; e < E; e++)
         if (count[e] && !on_gpu[e]) U.push_back(e);
     for (int e = 0; e < E; e++) (on_gpu[e] ? rs_.gpu_expert_runs : rs_.cpu_expert_runs) += count[e];
+    if (gcache_ && opt_.gpu_adaptive && !U.empty()) {  // offered to the cache once this step is done
+        std::vector<int> miss(U.size());
+        for (size_t i = 0; i < U.size(); i++) miss[i] = y.moe_idx * E + U[i];
+        std::stable_sort(miss.begin(), miss.end(), [&](int a, int b) { return count[a - y.moe_idx * E] > count[b - y.moe_idx * E]; });
+        pending_admit_.insert(pending_admit_.end(), miss.begin(), miss.end());
+    }
 
     // 3. process experts in groups that fit the store; prefetch the next group while
     //    this one computes

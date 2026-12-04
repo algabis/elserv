@@ -1,5 +1,6 @@
 // diag.cpp - see diag.h.
 #include "diag.h"
+#include <mutex>
 #include <algorithm>
 #include <cstdarg>
 #include <cstring>
@@ -75,7 +76,12 @@ bool is_gk(const std::string& n) { return n.rfind("gk.", 0) == 0; }  // GPU kern
 
 }  // namespace
 
+// Counters are created from more than one thread (each scope's first use); updates are not
+// locked: a counter is only updated by one thread at a time.
+static std::mutex g_counter_mu;
+
 Counter& counter(const char* name) {
+    std::lock_guard<std::mutex> lk(g_counter_mu);
     State& s = S();
     auto it = s.by_name.find(name);
     if (it != s.by_name.end()) return *it->second;
@@ -99,6 +105,8 @@ void enable_trace(const std::string& path) {
 }
 bool tracing() { return !S().trace_path.empty(); }
 void trace_event(const char* name, double t0, double t1, double bytes) {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
     State& s = S();
     if (s.events.size() < kMaxEvents) s.events.push_back({name, t0, t1, bytes});
 }

@@ -8,7 +8,7 @@ LDLIBS   ?= -ldl
 ARCH     ?= -march=native
 MODEL    ?= minicpm5
 INC      := -Isrc/core -Isrc/models/$(MODEL)
-CORE_SRC := src/core/kernels.cpp src/core/experts.cpp src/core/tokenizer.cpp src/core/platform.cpp src/core/probe.cpp src/core/plan.cpp src/core/diag.cpp src/core/gpu_none.cpp
+CORE_SRC := src/core/kernels.cpp src/core/experts.cpp src/core/tokenizer.cpp src/core/platform.cpp src/core/probe.cpp src/core/plan.cpp src/core/diag.cpp src/core/gpu_cache.cpp src/core/gpu_none.cpp
 SRC      := $(CORE_SRC) $(wildcard src/models/$(MODEL)/*.cpp) src/main.cpp
 HDR      := $(wildcard src/core/*.h src/models/$(MODEL)/*.h)
 

@@ -63,6 +63,7 @@ memory and speed:
 gpu (used automatically when the build has a backend and a device is present):
   --gpu auto|off        off: CPU only
   --gpu-experts N       routed experts to keep in VRAM (default: as many as fit)
+  --gpu-cache MODE      adaptive (default: VRAM experts follow the router) or fixed
   --gpu-reserve SIZE    VRAM to leave free (default 512M)
   --gpu-profile         time every GPU kernel on the device (shown by --stats, in --diag-json)
 
@@ -468,6 +469,7 @@ int main(int argc, char** argv) {
         else if (a == "--trace-experts") opt.trace_path = next();
         else if (a == "--gpu") opt.gpu = next();
         else if (a == "--gpu-experts") opt.gpu_experts = atoi(next());
+        else if (a == "--gpu-cache") opt.gpu_adaptive = std::string(next()) != "fixed";
         else if (a == "--gpu-reserve") opt.gpu_reserve = parse_bytes(next());
         else if (a == "--gpu-profile") gpu_profile = true;
         else die("unknown option %s (see --help)", a.c_str());

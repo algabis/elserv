@@ -21,7 +21,21 @@ namespace gpu {
 namespace {
 
 cudaStream_t g_stream = nullptr;
+cudaStream_t g_side = nullptr;  // copies that overlap the main stream
+int g_dev = 0;
 bool g_ok = false;
+
+// Step parameters in device memory, for work captured once into a graph and replayed: kernels
+// captured in graph mode read the position and step number from here instead of their
+// launch arguments.
+struct StepParams {
+    int pos;
+    uint32_t seq;
+};
+StepParams* g_dp = nullptr;      // device
+StepParams* g_hp = nullptr;      // pinned staging
+bool g_capturing = false;        // inside capture_begin/capture_end
+inline const StepParams* dpm() { return g_capturing ? g_dp : nullptr; }
 std::mutex g_mu;
 std::unordered_map<void*, size_t> g_allocs;
 double g_used = 0;
@@ -52,16 +66,14 @@ cudaEvent_t ev_get() {
         g_evpool.pop_back();
         return e;
     }
-    cudaEvent_t e;
-    CK(cudaEventCreate(&e));
-    return e;
+    die("gpu profiling: out of events (resolve more often)");
 }
 
 struct Prof {
     bool on = false;
     Pending p{};
     Prof(const char* kernel, double bytes) {
-        if (!g_prof) return;
+        if (!g_prof || g_capturing) return;
         on = true;
         const std::string name = std::string("gk.") + g_label + "." + kernel;
         p.c = &diag::counter(name.c_str());
@@ -196,8 +208,22 @@ __global__ void k_matvec_batched(const void* const* __restrict__ Wp, size_t rb, 
     }
 }
 
+struct BQ8 {
+    int qs[8];  // 32 int8
+    float d;
+};
+
+// One warp quantizes the 32 values v (one per lane) into *q.
+__device__ __forceinline__ void quant_warp(float v, BQ8* q, int lane) {
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float id = a > 0.f ? 127.f / a : 0.f;
+    ((int8_t*)q->qs)[lane] = (int8_t)__float2int_rn(v * id);
+    if (lane == 0) q->d = a / 127.f;
+}
+
 __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n,
-                          float eps) {
+                          float eps, BQ8* __restrict__ q) {
     __shared__ float part[32];
     const float* xr = x + (size_t)blockIdx.x * n;
     float* yr = y + (size_t)blockIdx.x * n;
@@ -213,7 +239,30 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
     }
     __syncthreads();
     const float r = rsqrtf(part[0] / n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = w[i] * (xr[i] * r);
+    if (!q) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = w[i] * (xr[i] * r);
+        return;
+    }
+    const int lane = threadIdx.x & 31, nb = n / 32;  // also the 8-bit copy, one warp per block
+    BQ8* qr = q + (size_t)blockIdx.x * nb;
+    for (int b = threadIdx.x >> 5; b < nb; b += blockDim.x >> 5) {
+        const int i = b * 32 + lane;
+        const float v = w[i] * (xr[i] * r);
+        yr[i] = v;
+        quant_warp(v, qr + b, lane);
+    }
+}
+
+// h = silu(g) * u and its 8-bit copy; grid (blocks of 8 x 32 values, m rows)
+__global__ void k_silu_mul_q(const float* __restrict__ g, const float* __restrict__ u, int ldg, float* __restrict__ h,
+                             int n, BQ8* __restrict__ q) {
+    const int r = blockIdx.y, b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, nb = n / 32;
+    if (b >= nb) return;
+    const int c = b * 32 + lane;
+    const float gv = g[(size_t)r * ldg + c];
+    const float v = gv / (1.f + __expf(-gv)) * u[(size_t)r * ldg + c];
+    h[(size_t)r * n + c] = v;
+    quant_warp(v, q + (size_t)r * nb + b, lane);
 }
 
 __global__ void k_silu_mul(const float* __restrict__ g, const float* __restrict__ u, int ldg, float* __restrict__ h,
@@ -233,7 +282,9 @@ __global__ void k_add(float* __restrict__ y, const float* __restrict__ a, const 
 
 // grid (T, nh + kvh), D/2 threads.
 __global__ void k_rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, int kvh, int D, int pos,
-                          const float* cs, const float* sn, __half* kc, __half* vc, int layer, int ctx) {
+                          const float* cs, const float* sn, __half* kc, __half* vc, int layer, int ctx,
+                          const StepParams* dp) {
+    if (dp) pos = dp->pos;
     const int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x, half = D / 2;
     const float c = cs[t * half + i], s = sn[t * half + i];
     float* p;
@@ -317,10 +368,19 @@ __global__ void k_attention(const float* __restrict__ qg, int qw, int qstride, i
 template <int D>
 __global__ void k_attention_split(const float* __restrict__ qg, int qstride, const __half* __restrict__ kc,
                                   const __half* __restrict__ vc, int layer, int ctx, int nh, int kvh, int n, int chunk,
-                                  float* __restrict__ part) {
+                                  float* __restrict__ part, const StepParams* dp, int per_split) {
     constexpr int VPL = D / 32;
     __shared__ float sm[kWarps], sl[kWarps], sacc[kWarps][D];
     const int h = blockIdx.x, sidx = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (dp) {  // graph mode: the grid has the most splits; the position decides how many work
+        n = dp->pos + 1;
+        const int S = min((int)gridDim.y, max(2, (n + per_split - 1) / per_split));
+        chunk = (n + S - 1) / S;
+        if (sidx >= S) {
+            if (threadIdx.x == 0) part[((size_t)h * gridDim.y + sidx) * (D + 2) + D + 1] = 0.f;  // empty
+            return;
+        }
+    }
     const int kh = h / (nh / kvh);
     const int j0 = sidx * chunk, j1 = min(n, j0 + chunk);
     const float* q = qg + (size_t)h * qstride;
@@ -410,6 +470,122 @@ __global__ void k_weighted_sum(const float* __restrict__ y, int ldy, const float
 
 unsigned nblk(size_t n, int b) { return (unsigned)((n + b - 1) / b); }
 
+// One block per token, one thread per expert (E <= 1024).
+__global__ void k_moe_route(const float* __restrict__ logits, const float* __restrict__ bias, int E, int K, int n_group,
+                            int topk_group, int norm, float scale, int* __restrict__ ids, float* __restrict__ w) {
+    extern __shared__ float sh[];
+    float* s = sh;           // E: sigmoid
+    float* choice = sh + E;  // E: selection score
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    __shared__ int sel[64];
+    __shared__ unsigned char taken[1024];
+    const int t = blockIdx.x, e = threadIdx.x;
+    if (e < 1024) taken[e] = 0;
+    if (e < E) {
+        const float v = 1.0f / (1.0f + expf(-logits[(size_t)t * E + e]));
+        s[e] = v;
+        choice[e] = v + bias[e];
+    }
+    __syncthreads();
+    if (n_group > 1 && e == 0) {  // few groups: serial, same order as the CPU
+        const int per = E / n_group;
+        float gsum[64];
+        bool keep[64];
+        for (int g = 0; g < n_group; g++) {
+            float a = -INFINITY, b = -INFINITY;
+            for (int i = g * per; i < (g + 1) * per; i++) {
+                if (choice[i] > a) { b = a; a = choice[i]; } else if (choice[i] > b) b = choice[i];
+            }
+            gsum[g] = a + b;
+            keep[g] = false;
+        }
+        for (int r = 0; r < topk_group; r++) {
+            int best = -1;
+            for (int g = 0; g < n_group; g++)
+                if (!keep[g] && (best < 0 || gsum[g] > gsum[best])) best = g;
+            keep[best] = true;
+        }
+        for (int g = 0; g < n_group; g++)
+            if (!keep[g])
+                for (int i = g * per; i < (g + 1) * per; i++) choice[i] = -INFINITY;
+    }
+    __syncthreads();
+    const int lane = e & 31, warp = e >> 5, nw = (blockDim.x + 31) >> 5;
+    for (int k = 0; k < K; k++) {  // K rounds of arg-max (ties: lower id)
+        const bool ok = e < E && !taken[e];
+        float v = ok ? choice[e] : -INFINITY;
+        int id = ok ? e : 0x7fffffff;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float v2 = __shfl_xor_sync(0xffffffffu, v, o);
+            const int i2 = __shfl_xor_sync(0xffffffffu, id, o);
+            if (v2 > v || (v2 == v && i2 < id)) { v = v2; id = i2; }
+        }
+        if (lane == 0) { bv[warp] = v; bi[warp] = id; }
+        __syncthreads();
+        if (e == 0) {
+            float bvv = bv[0];
+            int bid = bi[0];
+            for (int i = 1; i < nw; i++)
+                if (bv[i] > bvv || (bv[i] == bvv && bi[i] < bid)) { bvv = bv[i]; bid = bi[i]; }
+            sel[k] = bid;
+            taken[bid] = 1;
+        }
+        __syncthreads();
+    }
+    if (e == 0) {
+        for (int i = 1; i < K; i++) {  // ascending id: fixed combine order
+            const int x = sel[i];
+            int j = i - 1;
+            while (j >= 0 && sel[j] > x) { sel[j + 1] = sel[j]; j--; }
+            sel[j + 1] = x;
+        }
+        float sum = 0.f;
+        for (int k = 0; k < K; k++) sum += s[sel[k]];
+        for (int k = 0; k < K; k++) {
+            float v = s[sel[k]];
+            if (norm) v /= (sum + 1e-20f);
+            ids[(size_t)t * K + k] = sel[k];
+            w[(size_t)t * K + k] = v * scale;
+        }
+    }
+}
+
+// out[t][j] += sum over k (ascending) of resident experts: w * y
+__global__ void k_moe_combine(const float* __restrict__ y, const float* __restrict__ w, const int* __restrict__ ids,
+                              const void* const* __restrict__ tab, int base, int K, int n, float* __restrict__ out) {
+    const int t = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    float s = 0.f;
+    for (int k = 0; k < K; k++) {
+        const int i = t * K + k;
+        if (tab[base + ids[i]]) s += w[i] * y[(size_t)i * n + j];
+    }
+    out[(size_t)t * n + j] += s;
+}
+
+__global__ void k_signal(uint32_t* flag, uint32_t v, const StepParams* dp) {
+    if (dp) v = dp->seq;
+    __threadfence_system();
+    *(volatile uint32_t*)flag = v;
+    __threadfence_system();
+}
+
+__global__ void k_wait_add(const uint32_t* flag, uint32_t v, const uint32_t* skip, const float* src, float* y,
+                           size_t n, const StepParams* dp) {
+    __shared__ int go;
+    if (dp) v = dp->seq;
+    if (threadIdx.x == 0) {
+        while (*(volatile const uint32_t*)flag != v) __nanosleep(200);
+        __threadfence_system();
+        go = *(volatile const uint32_t*)skip == 0;
+    }
+    __syncthreads();
+    if (!go) return;
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += ((volatile const float*)src)[i];
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ device and memory
@@ -434,6 +610,10 @@ Info init(int device) {
     e = cudaSetDevice(device);
     if (e != cudaSuccess) { info.error = cudaGetErrorString(e); return info; }
     CK(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&g_side, cudaStreamNonBlocking));
+    CK(cudaMalloc(&g_dp, sizeof(StepParams)));
+    CK(cudaHostAlloc(&g_hp, sizeof(StepParams), cudaHostAllocDefault));
+    g_dev = device;
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
     info.ok = true;
@@ -485,6 +665,14 @@ void* host_alloc(size_t bytes) {
     return p;
 }
 void host_free(void* p) { if (p) cudaFreeHost(p); }
+void* host_alloc_mapped(size_t bytes) {
+    void* p = nullptr;
+    CK(cudaHostAlloc(&p, bytes ? bytes : 1, cudaHostAllocMapped));
+    void* d = nullptr;
+    CK(cudaHostGetDevicePointer(&d, p, 0));
+    if (d != p) die("cuda: mapped host memory has a different device address (no unified addressing)");
+    return p;
+}
 
 void upload(void* dst, const void* src, size_t bytes) { CK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice)); }
 void h2d(void* dst, const void* src, size_t bytes) {
@@ -524,24 +712,198 @@ void sync() {
     if (g_prof) resolve();
 }
 void flush() {
-    if (!g_ok) return;
+    if (!g_ok || g_capturing) return;
     cudaStreamQuery(g_stream);  // submits the WDDM batch; "not ready" is the expected answer
     cudaGetLastError();
 }
-void profile(bool on) { g_prof = on && g_ok; }
+void upload_side(void* dst, const void* src, size_t bytes, Event* after, Event* done) {
+    cudaSetDevice(g_dev);  // the calling thread may be new to the device
+    if (after) CK(cudaStreamWaitEvent(g_side, after->e, 0));
+    CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_side));
+    if (done) CK(cudaEventRecord(done->e, g_side));
+    cudaStreamQuery(g_side);  // submit now (WDDM)
+    cudaGetLastError();
+}
+bool query(Event* ev) {
+    const cudaError_t e = cudaEventQuery(ev->e);
+    if (e == cudaSuccess) return true;
+    cudaGetLastError();
+    if (e != cudaErrorNotReady) die("cuda: %s", cudaGetErrorString(e));
+    return false;
+}
+void sync_side() {
+    if (g_ok && g_side) cudaStreamSynchronize(g_side);
+}
+void profile(bool on) {
+    g_prof = on && g_ok;
+    // Events are made up front: creating one while queued work runs can stall (see q8_scratch).
+    while (g_prof && g_evpool.size() < 65536) {
+        cudaEvent_t e;
+        CK(cudaEventCreate(&e));
+        g_evpool.push_back(e);
+    }
+}
 bool profiling() { return g_prof; }
 void label(const char* l) { g_label = l ? l : ""; }
 
 // ------------------------------------------------------------------ operations
 
-void rmsnorm(const float* x, const float* w, float* y, int T, int n, float eps) {
+void rmsnorm(const float* x, const float* w, float* y, int T, int n, float eps, void* q) {
     Prof pr("rmsnorm", 8.0 * T * n);
-    k_rmsnorm<<<T, 256, 0, g_stream>>>(x, w, y, n, eps);
+    if (q && n % 32) die("gpu rmsnorm: %d not a multiple of 32", n);
+    k_rmsnorm<<<T, 256, 0, g_stream>>>(x, w, y, n, eps, (BQ8*)q);
+    CKL();
+}
+
+// ---- matrix-vector products with 8-bit activations (the decode path)
+//
+// x is quantized to blocks of 32 int8 with one f32 scale (as the CPU path does), and each
+// weight block is dotted with dp4a: 4 multiply-adds per instruction, 1 byte of x per weight
+// instead of 4. TPR threads share a row (a fixed-order reduction: deterministic).
+
+// Rows r < nrows of X (r*ldx) to Q[r*nb + b]; one warp per 32-block.
+__global__ void k_quant_q8(const float* __restrict__ X, int ldx, int nb, BQ8* __restrict__ Q) {
+    const int r = blockIdx.y, b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= nb) return;
+    const float v = X[(size_t)r * ldx + b * 32 + lane];
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float d = a / 127.f, id = a > 0.f ? 127.f / a : 0.f;
+    BQ8* q = Q + (size_t)r * nb + b;
+    ((int8_t*)q->qs)[lane] = (int8_t)__float2int_rn(v * id);
+    if (lane == 0) q->d = d;
+}
+
+__device__ __forceinline__ int ld_int_b2(const uint8_t* p) {  // 2-byte aligned 32-bit load
+    const uint16_t* h = (const uint16_t*)p;
+    return (int)h[0] | ((int)h[1] << 16);
+}
+
+// Weights of item i: Wp[i], or (table) tab[base + ids[i]] + woff (nullptr: skipped), or W0.
+// x row of item i: xrow[i], or i / xdiv (xdiv 0: row 0).
+struct MvArgs {
+    const void* const* Wp = nullptr;
+    const uint8_t* W0 = nullptr;
+    const void* const* tab = nullptr;
+    const int* ids = nullptr;
+    int base = 0;
+    size_t woff = 0;
+    const int* xrow = nullptr;
+    int xdiv = 0;
+};
+
+template <int DT, int TPR>
+__global__ void k_mmvq(MvArgs A, size_t rb, int rows, int nb, const BQ8* __restrict__ Q, float* __restrict__ Y,
+                       int ldy, int acc) {
+    constexpr int RPB = 128 / TPR, NW = TPR / 32;
+    const int item = blockIdx.y;
+    const uint8_t* W;
+    if (A.tab) {
+        W = (const uint8_t*)A.tab[A.base + A.ids[item]];
+        if (!W) return;  // uniform over the block
+        W += A.woff;
+    } else {
+        W = A.Wp ? (const uint8_t*)A.Wp[item] : A.W0;
+    }
+    const int xr = A.xrow ? A.xrow[item] : (A.xdiv ? item / A.xdiv : 0);
+    const BQ8* xq = Q + (size_t)xr * nb;
+    float* y = Y + (size_t)item * ldy;
+    const int rl = threadIdx.x / TPR, lr = threadIdx.x % TPR;
+    const int r = blockIdx.x * RPB + rl;
+    float s = 0.f;
+    if (r < rows) {
+        const uint8_t* w = W + (size_t)r * rb;
+        if (DT == (int)DType::Q4_0) {  // 2 tasks per block: ints {0,1}+{4,5} or {2,3}+{6,7} of x
+#pragma unroll 2
+            for (int task = lr; task < nb * 2; task += TPR) {
+                const int ib = task >> 1, i0 = (task & 1) * 2;
+                const uint8_t* blk = w + (size_t)ib * 18;
+                const int v0 = ld_int_b2(blk + 2 + 4 * i0), v1 = ld_int_b2(blk + 6 + 4 * i0);
+                const BQ8* xb = xq + ib;
+                const int u0 = xb->qs[i0], u1 = xb->qs[i0 + 1], h0 = xb->qs[i0 + 4], h1 = xb->qs[i0 + 5];
+                int si = __dp4a(v0 & 0x0F0F0F0F, u0, 0);
+                si = __dp4a(v1 & 0x0F0F0F0F, u1, si);
+                si = __dp4a((v0 >> 4) & 0x0F0F0F0F, h0, si);
+                si = __dp4a((v1 >> 4) & 0x0F0F0F0F, h1, si);
+                int sx = __dp4a(0x01010101, u0, 0);
+                sx = __dp4a(0x01010101, u1, sx);
+                sx = __dp4a(0x01010101, h0, sx);
+                sx = __dp4a(0x01010101, h1, sx);
+                s += half_at(blk) * xb->d * (float)(si - 8 * sx);
+            }
+        } else {  // Q8_0: 4 tasks per block, 2 ints each
+#pragma unroll 2
+            for (int task = lr; task < nb * 4; task += TPR) {
+                const int ib = task >> 2, i0 = (task & 3) * 2;
+                const uint8_t* blk = w + (size_t)ib * 34;
+                const BQ8* xb = xq + ib;
+                int si = __dp4a(ld_int_b2(blk + 2 + 4 * i0), xb->qs[i0], 0);
+                si = __dp4a(ld_int_b2(blk + 6 + 4 * i0), xb->qs[i0 + 1], si);
+                s += half_at(blk) * xb->d * (float)si;
+            }
+        }
+    }
+    s = warp_sum(s);
+    if (NW > 1) {
+        __shared__ float part[4];
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
+        __syncthreads();
+        if (lr == 0) {
+            s = 0.f;
+            for (int i = 0; i < NW; i++) s += part[rl * NW + i];
+        }
+    }
+    if (lr == 0 && r < rows) y[r] = acc ? y[r] + s : s;
+}
+
+static BQ8* g_q8 = nullptr;
+static size_t g_q8_n = 0;
+static BQ8* q8_scratch(size_t nblocks) {
+    // Allocating while queued work runs can stall until the GPU idles (WDDM), and a step's
+    // work waits on the host: reserve_scratch() sizes this up front.
+    if (nblocks > g_q8_n) die("gpu: activation scratch not reserved (%zu > %zu blocks)", nblocks, g_q8_n);
+    return g_q8;
+}
+
+static void quant_q8(const float* X, int ldx, int nrows, int cols, BQ8* Q) {
+    Prof pr("quant_q8", 0);
+    const int nb = cols / 32;
+    k_quant_q8<<<dim3(nblk(nb, 8), nrows), 256, 0, g_stream>>>(X, ldx, nb, Q);
     CKL();
 }
 
 template <int DT>
+static void mmvq_a(const MvArgs& A, size_t rb, int rows, int cols, const BQ8* Q, int n, float* Y, int ldy, bool acc) {
+    static const int tpt = getenv("ELSERV_GPU_MMVQ_TPT") ? atoi(getenv("ELSERV_GPU_MMVQ_TPT")) : 1;  // tasks per thread
+    const int nb = cols / 32, tasks = nb * (DT == (int)DType::Q4_0 ? 2 : 4) / tpt;
+    const int tpr = tasks >= 128 ? 128 : tasks >= 64 ? 64 : 32;
+    const dim3 grid(nblk(rows, 128 / tpr), n);
+    if (tpr == 128) k_mmvq<DT, 128><<<grid, 128, 0, g_stream>>>(A, rb, rows, nb, Q, Y, ldy, acc);
+    else if (tpr == 64) k_mmvq<DT, 64><<<grid, 128, 0, g_stream>>>(A, rb, rows, nb, Q, Y, ldy, acc);
+    else k_mmvq<DT, 32><<<grid, 128, 0, g_stream>>>(A, rb, rows, nb, Q, Y, ldy, acc);
+    CKL();
+}
+template <int DT>
+static void mmvq(const void* const* Wp, const void* W0, size_t rb, int rows, int cols, const BQ8* Q, const int* xrow,
+                 int n, float* Y, int ldy, bool acc) {
+    MvArgs A;
+    A.Wp = Wp;
+    A.W0 = (const uint8_t*)W0;
+    A.xrow = xrow;
+    mmvq_a<DT>(A, rb, rows, cols, Q, n, Y, ldy, acc);
+}
+
+static bool g_mmvq_on = getenv("ELSERV_GPU_F32_ACT") == nullptr;  // diagnostics: f32 activations instead
+
+template <int DT>
 static void matvec_t(const void* W, int rows, int cols, const float* X, int ldx, int T, float* Y, int ldy, bool acc) {
+    if (T == 1 && DT != (int)DType::F32 && g_mmvq_on) {
+        BQ8* Q = q8_scratch(cols / 32);
+        quant_q8(X, ldx, 1, cols, Q);
+        Prof pr("matvec", (double)rows * rbytes((DType)DT, cols));
+        mmvq<DT>(nullptr, W, rbytes((DType)DT, cols), rows, cols, Q, nullptr, 1, Y, ldy, acc);
+        return;
+    }
     const size_t rb = rbytes((DType)DT, cols);
     Prof pr(T == 1 ? "matvec" : "matvecT", (double)rows * rb);
     if (T == 1) {
@@ -567,10 +929,26 @@ void matvec(DType t, const void* W, int rows, int cols, const float* X, int ldx,
     }
 }
 
-void matvec_batched(DType t, const void* const* W, int rows, int cols, const float* X, int ldx, const int* xrow,
-                    int n, float* Y, int ldy) {
+void matvec_q(DType t, const void* W, int rows, int cols, const void* Q, float* Y, bool accumulate) {
+    if (t != DType::Q4_0 && t != DType::Q8_0) die("gpu matvec_q: weight type %s unsupported", dtype_name(t));
+    const size_t rb = rbytes(t, cols);
+    Prof pr("matvec", (double)rows * rb);
+    if (t == DType::Q4_0) mmvq<(int)DType::Q4_0>(nullptr, W, rb, rows, cols, (const BQ8*)Q, nullptr, 1, Y, 0, accumulate);
+    else mmvq<(int)DType::Q8_0>(nullptr, W, rb, rows, cols, (const BQ8*)Q, nullptr, 1, Y, 0, accumulate);
+}
+
+void matvec_batched(DType t, const void* const* W, int rows, int cols, const float* X, int ldx, int nx,
+                    const int* xrow, int n, float* Y, int ldy) {
     if (n <= 0) return;
     const size_t rb = rbytes(t, cols);
+    if ((t == DType::Q4_0 || t == DType::Q8_0) && g_mmvq_on) {
+        BQ8* Q = q8_scratch((size_t)nx * (cols / 32));
+        quant_q8(X, ldx, nx, cols, Q);
+        Prof pr("matvec_batched", (double)n * rows * rb);
+        if (t == DType::Q4_0) mmvq<(int)DType::Q4_0>(W, nullptr, rb, rows, cols, Q, xrow, n, Y, ldy, false);
+        else mmvq<(int)DType::Q8_0>(W, nullptr, rb, rows, cols, Q, xrow, n, Y, ldy, false);
+        return;
+    }
     Prof pr("matvec_batched", (double)n * rows * rb);
     const int rpw = 1;
     const dim3 grid(nblk(rows, kWarps * rpw), n);
@@ -590,11 +968,18 @@ void matvec_batched(DType t, const void* const* W, int rows, int cols, const flo
     CKL();
 }
 
-void silu_mul(const float* g, const float* u, int ldg, float* h, int m, int n) {
+void silu_mul(const float* g, const float* u, int ldg, float* h, int m, int n, void* q) {
     Prof pr("silu_mul", 12.0 * m * n);
-    k_silu_mul<<<nblk((size_t)m * n, 256), 256, 0, g_stream>>>(g, u, ldg, h, m, n);
+    if (q) {
+        if (n % 32) die("gpu silu_mul: %d not a multiple of 32", n);
+        k_silu_mul_q<<<dim3(nblk(n / 32, 8), m), 256, 0, g_stream>>>(g, u, ldg, h, n, (BQ8*)q);
+    } else {
+        k_silu_mul<<<nblk((size_t)m * n, 256), 256, 0, g_stream>>>(g, u, ldg, h, m, n);
+    }
     CKL();
 }
+
+size_t q8_bytes(int rows, int cols) { return (size_t)rows * (cols / 32) * sizeof(BQ8); }
 
 void add(float* y, const float* a, const float* b, size_t n) {
     Prof pr("add", (b ? 16.0 : 12.0) * n);
@@ -606,7 +991,7 @@ void rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, i
              const float* cs, const float* sn, uint16_t* kc, uint16_t* vc, int layer, int ctx) {
     Prof pr("rope_kv", 0);
     k_rope_kv<<<dim3(T, nh + kvh), D / 2, 0, g_stream>>>(qg, qw, qstride, nh, k, v, kvh, D, pos, cs, sn, (__half*)kc,
-                                                          (__half*)vc, layer, ctx);
+                                                          (__half*)vc, layer, ctx, dpm());
     CKL();
 }
 
@@ -615,29 +1000,27 @@ void attention(const float* qg, int qw, int qstride, int gate_off, const uint16_
     Prof pr("attention", (double)T * kvh * (pos + (T + 1) / 2.0) * D * 4);
     const int n = pos + 1;
     static const int split_min = getenv("ELSERV_GPU_ATTN_SPLIT_MIN") ? atoi(getenv("ELSERV_GPU_ATTN_SPLIT_MIN")) : 512;
-    if (T == 1 && n >= split_min) {
+    const StepParams* dp = dpm();
+    if (T == 1 && (n >= split_min || dp)) {
         // Split the positions so ~4 blocks per SM run (32 heads alone fill few SMs).
-        const int S = std::min(64, std::max(2, n / 256));
+        static const int per_split = getenv("ELSERV_GPU_ATTN_CHUNK") ? atoi(getenv("ELSERV_GPU_ATTN_CHUNK")) : 256;
+        const int S = dp ? 64 : std::min(64, std::max(2, (n + per_split - 1) / per_split));
         const int chunk = (n + S - 1) / S;
         const size_t need = (size_t)nh * S * (D + 2);
-        if (need > g_attn_part_n) {
-            if (g_attn_part) cudaFree(g_attn_part);
-            CK(cudaMalloc(&g_attn_part, need * sizeof(float)));
-            g_attn_part_n = need;
-        }
+        if (need > g_attn_part_n) die("gpu attention: scratch not reserved (reserve_scratch)");
         const __half *k = (const __half*)kc, *v = (const __half*)vc;
         const dim3 grid(nh, S);
         switch (D) {
             case 64:
-                k_attention_split<64><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part);
+                k_attention_split<64><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part, dp, per_split);
                 k_attn_combine<64><<<nh, 64, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out);
                 break;
             case 128:
-                k_attention_split<128><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part);
+                k_attention_split<128><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part, dp, per_split);
                 k_attn_combine<128><<<nh, 128, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out);
                 break;
             case 256:
-                k_attention_split<256><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part);
+                k_attention_split<256><<<grid, 32 * kWarps, 0, g_stream>>>(qg, qstride, k, v, layer, ctx, nh, kvh, n, chunk, g_attn_part, dp, per_split);
                 k_attn_combine<256><<<nh, 256, 0, g_stream>>>(g_attn_part, S, qg, qstride, gate_off, out);
                 break;
             default: die("gpu attention: head_dim %d not implemented (64, 128, 256)", D);
@@ -661,6 +1044,109 @@ void weighted_sum(const float* y, int ldy, const float* w, const int* tok_first,
     Prof pr("weighted_sum", 0);
     k_weighted_sum<<<dim3(nblk(n, 256), T), 256, 0, g_stream>>>(y, ldy, w, tok_first, n, out, accumulate);
     CKL();
+}
+
+void reserve_scratch(size_t act_values, int heads, int head_dim) {
+    const size_t nb = act_values / 32 + 64;
+    if (nb > g_q8_n) {
+        if (g_q8) cudaFree(g_q8);
+        CK(cudaMalloc(&g_q8, nb * sizeof(BQ8)));
+        g_q8_n = nb;
+    }
+    const size_t na = (size_t)heads * 64 * (head_dim + 2);
+    if (na > g_attn_part_n) {
+        if (g_attn_part) cudaFree(g_attn_part);
+        CK(cudaMalloc(&g_attn_part, na * sizeof(float)));
+        g_attn_part_n = na;
+    }
+}
+void moe_route(const float* logits, const float* bias, int T, int E, int K, int n_group, int topk_group, bool norm,
+               float scale, int* ids, float* w) {
+    if (E > 1024 || K > 64 || n_group > 64) die("gpu moe_route: %d experts, top %d, %d groups unsupported", E, K, n_group);
+    Prof pr("moe_route", 0);
+    const int th = (E + 31) / 32 * 32;
+    k_moe_route<<<T, th, 2 * E * sizeof(float), g_stream>>>(logits, bias, E, K, n_group, topk_group, norm ? 1 : 0, scale,
+                                                         ids, w);
+    CKL();
+}
+
+void moe_experts(DType t, const void* const* table, int base, const int* ids, const float* w, int T, int K,
+                 const float* X, const void* Xq, int Hd, int MI, size_t gu_bytes, float* eg, float* eh, float* ey,
+                 float* out) {
+    if (t != DType::Q4_0 && t != DType::Q8_0) die("gpu moe_experts: expert type %s unsupported", dtype_name(t));
+    const int A = T * K;
+    const size_t rbh = rbytes(t, Hd), rbi = rbytes(t, MI);
+    MvArgs a;
+    a.tab = table;
+    a.ids = ids;
+    a.base = base;
+    BQ8* Qs = q8_scratch((size_t)A * (MI / 32) + (size_t)T * (Hd / 32));
+    {  // gate|up
+        const BQ8* Q = (const BQ8*)Xq;
+        if (!Q) {
+            quant_q8(X, Hd, T, Hd, Qs + (size_t)A * (MI / 32));
+            Q = Qs + (size_t)A * (MI / 32);
+        }
+        Prof pr("matvec_batched", 0);
+        a.xdiv = K;
+        if (t == DType::Q4_0) mmvq_a<(int)DType::Q4_0>(a, rbh, 2 * MI, Hd, Q, A, eg, 2 * MI, false);
+        else mmvq_a<(int)DType::Q8_0>(a, rbh, 2 * MI, Hd, Q, A, eg, 2 * MI, false);
+    }
+    silu_mul(eg, eg + MI, 2 * MI, eh, A, MI, Qs);  // with the 8-bit copy for down
+    {  // down
+        const BQ8* Q = Qs;
+        Prof pr("matvec_batched", 0);
+        a.xdiv = 1;
+        a.woff = gu_bytes;
+        if (t == DType::Q4_0) mmvq_a<(int)DType::Q4_0>(a, rbi, Hd, MI, Q, A, ey, Hd, false);
+        else mmvq_a<(int)DType::Q8_0>(a, rbi, Hd, MI, Q, A, ey, Hd, false);
+    }
+    Prof pr("combine", 0);
+    k_moe_combine<<<dim3(nblk(Hd, 256), T), 256, 0, g_stream>>>(ey, w, ids, table, base, K, Hd, out);
+    CKL();
+}
+
+void signal(uint32_t* flag, uint32_t v) {
+    k_signal<<<1, 1, 0, g_stream>>>(flag, v, dpm());
+    CKL();
+}
+void wait_add(const uint32_t* flag, uint32_t v, const uint32_t* skip, const float* src, float* y, size_t n) {
+    Prof pr("wait_add", 0);
+    k_wait_add<<<nblk(n, 256), 256, 0, g_stream>>>(flag, v, skip, src, y, n, dpm());
+    CKL();
+}
+
+// ---- graphs
+
+void set_step(int pos, uint32_t seq) {
+    g_hp->pos = pos;
+    g_hp->seq = seq;
+    CK(cudaMemcpyAsync(g_dp, g_hp, sizeof(StepParams), cudaMemcpyHostToDevice, g_stream));
+}
+
+struct Graph {
+    cudaGraphExec_t exec = nullptr;
+};
+
+void capture_begin() {
+    if (g_prof) die("gpu: graph capture with profiling on");
+    CK(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal));
+    g_capturing = true;
+}
+Graph* capture_end() {
+    cudaGraph_t gr = nullptr;
+    g_capturing = false;
+    CK(cudaStreamEndCapture(g_stream, &gr));
+    Graph* g = new Graph;
+    CK(cudaGraphInstantiate(&g->exec, gr, 0));
+    cudaGraphDestroy(gr);
+    return g;
+}
+void graph_launch(Graph* g) { CK(cudaGraphLaunch(g->exec, g_stream)); }
+void graph_destroy(Graph* g) {
+    if (!g) return;
+    cudaGraphExecDestroy(g->exec);
+    delete g;
 }
 
 }  // namespace gpu

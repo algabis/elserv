@@ -17,6 +17,15 @@
 #define ELSERV_NEON 1
 #endif
 
+// A hint for spin-wait loops (frees the core's shared resources for its sibling thread).
+inline void cpu_relax() {
+#if defined(ELSERV_X86)
+    _mm_pause();
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+    __asm__ __volatile__("yield");
+#endif
+}
+
 // Instruction-set features as one set of names for every compiler. GCC and Clang define
 // __FMA__/__F16C__/__AVXVNNI__ from -m flags; MSVC only defines __AVX2__ for /arch:AVX2
 // (which permits FMA and F16C), and needs ELSERV_AVXVNNI from the build for VNNI.

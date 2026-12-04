@@ -32,7 +32,7 @@ exit /b 1
 cd /d "%~dp0"
 if not exist build mkdir build
 set FLAGS=/nologo /O2 /Oi /std:c++17 /EHsc /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX %ISA% /Isrc\core /Isrc\models\%MODEL%
-set CORE=src\core\kernels.cpp src\core\experts.cpp src\core\tokenizer.cpp src\core\platform.cpp src\core\probe.cpp src\core\plan.cpp src\core\diag.cpp
+set CORE=src\core\kernels.cpp src\core\experts.cpp src\core\tokenizer.cpp src\core\platform.cpp src\core\probe.cpp src\core\plan.cpp src\core\diag.cpp src\core\gpu_cache.cpp
 
 rem ---- GPU backend: CUDA when the toolkit is installed, otherwise the no-GPU stub
 set GPU_SRC=src\core\gpu_none.cpp

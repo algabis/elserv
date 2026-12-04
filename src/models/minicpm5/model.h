@@ -14,11 +14,17 @@
 // Router: s = sigmoid(W_r x) in fp32; experts chosen by top-k of (s + bias); weights are
 // the *unbiased* s of the chosen experts, renormalised, times routed_scaling_factor.
 #pragma once
+#include <initializer_list>
 #include <memory>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 #include "experts.h"
 #include "gpu.h"
+#include "gpu_cache.h"
 #include "json.h"
 #include "kernels.h"
 #include "plan.h"
@@ -76,6 +82,7 @@ struct Options {
     std::string gpu = "auto";   // auto: use a GPU if one is available | off
     double gpu_reserve = 512e6; // VRAM left free (other apps, driver, fragmentation)
     int gpu_experts = -1;       // routed experts to keep in VRAM (-1: as many as fit)
+    bool gpu_adaptive = true;   // VRAM experts follow the router (false: a fixed set)
 };
 
 struct RunStats {
@@ -138,18 +145,19 @@ class Model {
     void router_logits(int l, int T);
     // Route from rlog_, run the routed experts on the CPU (and, with a GPU, queue the ones
     // resident in VRAM there), combine the CPU part into mlp_out_.
-    void moe_routed(int l, int T);
+    void moe_routed(int l, int T, bool routed = false);  // routed: ridx_/rw_ already set (by the GPU)
 
     // ---- GPU path: trunk, KV cache and the hottest experts in VRAM, other experts on the CPU
     bool gpu_init();
     void gpu_load();
     void forward_gpu(const int* tokens, int n, int pos, float* logits, bool all_logits);
     const void* gpu_upload(const Tensor& t);
+    bool gpu_upload_cat(std::initializer_list<std::pair<const Tensor*, const void**>> parts);
     const float* gpu_upload_f32(const float* p, size_t n);
     void rope_tables(int T, int pos);
     // Queue the routed experts marked on_gpu (all resident in VRAM) and add their weighted
     // sum to the GPU hidden state.
-    void gpu_routed_experts(int l, int T, const std::vector<char>& on_gpu);
+    bool gpu_service(int m, uint32_t seq, int T, bool block);  // the CPU's part of MoE layer m
     void predict_and_prefetch(int l);
     void route(int l, const float* x, int* idx, float* w);
 
@@ -198,7 +206,8 @@ class Model {
         const void *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr;
         const void *gate = nullptr, *up = nullptr, *down = nullptr;
         const void *router = nullptr, *sh_gate = nullptr, *sh_up = nullptr, *sh_down = nullptr;
-        const float *in_norm = nullptr, *post_norm = nullptr;
+        const float *in_norm = nullptr, *post_norm = nullptr, *bias = nullptr;
+        bool qkv = false, sh_gu = false;  // q|k|v and shared gate|up adjacent in VRAM (one matvec)
     };
     bool gpu_ = false;
     gpu::Info gpu_info_;
@@ -210,13 +219,27 @@ class Model {
     float *g_g_ = nullptr, *g_u_ = nullptr, *g_hh_ = nullptr, *g_mo_ = nullptr, *g_rlog_ = nullptr;
     float *g_logits_ = nullptr, *g_cs_ = nullptr, *g_sn_ = nullptr;
     float *g_eg_ = nullptr, *g_eh_ = nullptr, *g_ey_ = nullptr;  // GPU experts: gate|up, h, y
-    uint8_t* g_elist_ = nullptr;                                 // expert work list (device)
-    float *p_xn_ = nullptr, *p_rlog_ = nullptr, *p_mo_ = nullptr, *p_logits_ = nullptr, *p_rope_ = nullptr;
-    uint8_t* p_elist_ = nullptr;                                 // expert work list (pinned host)
-    gpu::Event* g_ev_ = nullptr;
+    void *g_xq_ = nullptr, *g_hq_ = nullptr;  // 8-bit copies of xn / h for the decode matvecs
+    float* g_qkv_ = nullptr;                 // decode: q|gate, k, v of one token
+    int* g_ids_ = nullptr;           // routing on the GPU: T x K expert ids and weights
+    float* g_w_ = nullptr;
+    const void** g_table_ = nullptr;  // per expert key: its weights in VRAM, or nullptr
+    const void** p_table_ = nullptr;  // pinned: the table as uploaded for the current step
+    float *p_xn_ = nullptr, *p_logits_ = nullptr, *p_rope_ = nullptr;
+    // per MoE layer, for the CPU's part: x, ids, weights (pinned, filled by the GPU) and
+    // the result plus flags (host-mapped, read by the GPU)
+    float* p_lxn_ = nullptr;
+    int* p_lids_ = nullptr;
+    float* p_lw_ = nullptr;
+    float* m_mo_ = nullptr;
+    uint32_t* m_flags_ = nullptr;  // [n_moe] routing ready, [n_moe] CPU part ready, [n_moe] skip
+    uint32_t seq_ = 0;
+    gpu::Graph* g_graph_ = nullptr;  // the decode step, captured
+    bool g_graphs_ = getenv("ELSERV_GPU_NO_GRAPH") == nullptr;
+    std::vector<int> moe_layer_;      // moe index -> layer
+    std::vector<int> pending_admit_;  // experts the CPU ran this step: offered to the cache after it
     std::vector<void*> g_allocs_;
-    std::vector<const uint8_t*> g_expert_;  // per expert key: block in VRAM, or nullptr
-    int g_expert_count_ = 0;
+    std::unique_ptr<GpuExpertCache> gcache_;  // routed experts in VRAM
     double g_trunk_bytes_ = 0, g_kv_bytes_ = 0, g_expert_bytes_ = 0, g_scratch_bytes_ = 0;
 };
 

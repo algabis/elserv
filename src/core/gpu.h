@@ -41,6 +41,9 @@ void* alloc(size_t bytes);  // device memory; nullptr when out of memory
 void free(void* p);
 void* host_alloc(size_t bytes);  // pinned host memory, for fast async copies
 void host_free(void* p);
+// Pinned host memory the GPU reads and writes directly (zero-copy), for flags and small
+// buffers shared while work runs. The same address is valid on both sides. host_free frees it.
+void* host_alloc_mapped(size_t bytes);
 
 // Copies. upload() is synchronous (load time); h2d/d2h are queued on the stream.
 void upload(void* dst, const void* src, size_t bytes);
@@ -60,32 +63,49 @@ void sync();
 // wait. Cheap and non-blocking; a no-op where the driver submits immediately.
 void flush();
 
+// A second stream for copies (a copy engine), concurrent with the main stream. upload_side
+// waits until the main stream has passed `after` (record()ed there; may be nullptr), copies
+// from pinned host memory and records `done`. Safe to call from one helper thread while the
+// main thread queues work. query() tells, without blocking, whether `done` has passed.
+void upload_side(void* dst, const void* pinned_src, size_t bytes, Event* after, Event* done);
+bool query(Event* e);
+void sync_side();
+
 // Profiling (diagnostics): when on, every operation is timed on the device with events and
 // reported to diag as "gk.<label>.<kernel>" counters (device time and bytes), resolved at the
 // next wait()/sync(). label() names the part of the model that the following operations
 // belong to (a string literal; it stays until changed). Costs two events per operation.
 void profile(bool on);
+// Size the backend's internal scratch for activations of up to act_values floats per
+// operation and attention over `heads` heads of head_dim. Call once after loading, before
+// queuing work (allocating later could stall behind queued work that waits on the host).
+void reserve_scratch(size_t act_values, int heads, int head_dim);
 bool profiling();
 void label(const char* l);
 
 // ---- operations (all queued on the stream)
 
 // y[t] = w * x[t] / rms(x[t]), rows of n, T rows.
-void rmsnorm(const float* x, const float* w, float* y, int T, int n, float eps);
+// If q: also an 8-bit copy of y for matvec_q / moe_experts (q8_bytes(T, n)).
+void rmsnorm(const float* x, const float* w, float* y, int T, int n, float eps, void* q = nullptr);
 
 // Y[t*ldy + r] = sum_c W[r][c] * X[t*ldx + c] for r < rows, t < T. W is in `t`'s packed
 // row format (rows of row_bytes(t, cols)). If accumulate, adds to Y instead.
 void matvec(DType t, const void* W, int rows, int cols, const float* X, int ldx, int T, float* Y, int ldy,
             bool accumulate = false);
 
+// One vector already in 8-bit form (from rmsnorm/silu_mul): Y (+)= W x. q8_0/q4_0 weights.
+void matvec_q(DType t, const void* W, int rows, int cols, const void* Q, float* Y, bool accumulate = false);
+
 // Many small matrix-vector products in one launch: item i multiplies the matrix at
 // W[i] (device pointer to packed rows; `rows` x `cols`) by X + xrow[i]*ldx and writes
-// Y + i*ldy. W and xrow are device arrays of n entries.
-void matvec_batched(DType t, const void* const* W, int rows, int cols, const float* X, int ldx, const int* xrow,
-                    int n, float* Y, int ldy);
+// Y + i*ldy. W and xrow are device arrays of n entries; X has nx rows (xrow[i] < nx).
+void matvec_batched(DType t, const void* const* W, int rows, int cols, const float* X, int ldx, int nx,
+                    const int* xrow, int n, float* Y, int ldy);
 
 // h[i*n + j] = silu(g[i*ldg + j]) * u[i*ldg + j], i < m, j < n.
-void silu_mul(const float* g, const float* u, int ldg, float* h, int m, int n);
+void silu_mul(const float* g, const float* u, int ldg, float* h, int m, int n, void* q = nullptr);  // q: as rmsnorm
+size_t q8_bytes(int rows, int cols);
 // y[i] += a[i] (+ b[i] when b != nullptr), i < n.
 void add(float* y, const float* a, const float* b, size_t n);
 
@@ -106,6 +126,44 @@ void attention(const float* qg, int qw, int qstride, int gate_off, const uint16_
 // as tok_first[t]..tok_first[t+1]-1 in ascending order (fixed sum order). out is n wide.
 void weighted_sum(const float* y, int ldy, const float* w, const int* tok_first, int T, int n, float* out,
                   bool accumulate);
+
+// ---- mixture of experts with the routing on the GPU
+
+// Per token: s = sigmoid(logit), selection by s + bias (optionally group-limited: the
+// topk_group groups with the largest sum of their top two), the K best in ascending expert
+// id, weights s (normalised to sum 1 if norm), times scale. Ties go to the lower id.
+void moe_route(const float* logits, const float* bias, int T, int E, int K, int n_group, int topk_group, bool norm,
+               float scale, int* ids, float* w);
+
+// Routed experts whose weights are in VRAM, located through a device table: item i is
+// token i/K with expert ids[i] at table[base + ids[i]] (gate|up rows 2*MI x Hd, then down
+// rows Hd x MI at +gu_bytes), or nullptr when not resident (skipped: the host computes it).
+// out[t] += sum over resident k, in ascending k, of w[i] * down(silu(gate x) * up x).
+// eg, eh, ey: scratch of T*K*2*MI, T*K*MI, T*K*Hd floats.
+// Xq: X's 8-bit copy if the caller has it (else made here).
+void moe_experts(DType t, const void* const* table, int base, const int* ids, const float* w, int T, int K,
+                 const float* X, const void* Xq, int Hd, int MI, size_t gu_bytes, float* eg, float* eh, float* ey,
+                 float* out);
+
+// Host <-> GPU hand-off without a round trip through the host's queue. signal() writes v to
+// *flag (host-mapped) once the work queued before it is done. wait_add() holds the stream
+// until the host has set *flag == v, then adds src (host-mapped, n floats) to y unless the
+// host set *skip != 0.
+void signal(uint32_t* flag, uint32_t v);
+void wait_add(const uint32_t* flag, uint32_t v, const uint32_t* skip, const float* src, float* y, size_t n);
+
+// ---- graphs: a step's work captured once and replayed with one launch
+//
+// Between capture_begin and capture_end operations are recorded, not run, and the ones that
+// depend on the step (rope_kv and attention: the position; signal and wait_add: the value)
+// read it from device memory that set_step() fills before each launch. Attention is captured
+// in its split form for one token, sized for any position. No profiling while capturing.
+struct Graph;
+void set_step(int pos, uint32_t seq);  // queued: for graphs launched after it
+void capture_begin();
+Graph* capture_end();
+void graph_launch(Graph* g);
+void graph_destroy(Graph* g);
 
 }  // namespace gpu
 }  // namespace elserv
