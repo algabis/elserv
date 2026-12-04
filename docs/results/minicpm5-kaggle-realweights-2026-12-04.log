@@ -1,0 +1,911 @@
+1.7s 1 [      0s] === stage setup
+1.7s 2 [      0s] [setup]                total        used        free      shared  buff/cache   available | Mem:           32098         961       27023           1        4570       31137 | overlay         8.0T  5.6T  2.5T  70% / |
+1.7s 3 [      0s] $ lscpu | egrep 'Model name|^CPU\(s\)|Thread|Core|L3|Flags' ; nproc; free -g; df -h / /kaggle/working 2>/dev/null; uname -a
+1.8s 4 [      0s]   rc=0 0.0s
+1.8s 5 CPU(s):                                  4
+1.8s 6 Model name:                              Intel(R) Xeon(R) CPU @ 2.20GHz
+1.8s 7 Thread(s) per core:                      2
+1.8s 8 Core(s) per socket:                      2
+1.8s 9 Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch pti ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm rdseed adx smap xsaveopt arat md_clear arch_capabilities
+1.8s 10 L3 cache:                                55 MiB (1 instance)
+1.8s 11 4
+1.8s 12 total        used        free      shared  buff/cache   available
+1.8s 13 Mem:              31           0          26           0           4          30
+1.8s 14 Swap:              0           0           0
+1.8s 15 Filesystem      Size  Used Avail Use% Mounted on
+1.8s 16 overlay         8.0T  5.6T  2.5T  70% /
+1.8s 17 /dev/loop2       20G  152K   20G   1% /kaggle/working
+1.8s 18 Linux 41616236286d 6.18.55+ #1 SMP Thu Oct 22 16:37:21 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+1.8s 19 
+1.8s 20 [      0s] $ find /kaggle/input -maxdepth 4 | head -40
+1.9s 21 [      0s]   rc=0 0.1s
+1.9s 22 /kaggle/input
+1.9s 23 /kaggle/input/datasets
+1.9s 24 /kaggle/input/datasets/algabis
+1.9s 25 /kaggle/input/datasets/algabis/mc5-kit
+1.9s 26 /kaggle/input/datasets/algabis/mc5-kit/llama_dump.cpp
+1.9s 27 /kaggle/input/datasets/algabis/mc5-kit/mc5
+1.9s 28 /kaggle/input/datasets/algabis/mc5-kit/prompts.py
+1.9s 29 /kaggle/input/datasets/algabis/mc5-kit/ref_stream.py
+1.9s 30 
+2.4s 31 [      1s] kit tars: [] kit dirs: ['/kaggle/input/datasets/algabis/mc5-kit']
+4.0s 32 [      2s] $ ls /root/w/kit /root/w/kit/mc5
+4.0s 33 [      2s]   rc=0 0.0s
+4.0s 34 /root/w/kit:
+4.0s 35 llama_dump.cpp
+4.0s 36 mc5
+4.0s 37 prompts.py
+4.0s 38 ref_stream.py
+4.0s 39 
+4.0s 40 /root/w/kit/mc5:
+4.0s 41 CMakeLists.txt
+4.0s 42 docs
+4.0s 43 LICENSE
+4.0s 44 Makefile
+4.0s 45 README.md
+4.0s 46 src
+4.0s 47 tests
+4.0s 48 tools
+4.0s 49 
+4.0s 50 [      2s] $ cd /root/w/kit/mc5 && make -j4 2>&1 | tail -5 && ls -la build/
+22.2s 51 [     21s]   rc=0 18.2s
+22.2s 52 mkdir -p build
+22.2s 53 g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -march=native src/kernels.cpp src/experts.cpp src/model.cpp src/tokenizer.cpp src/main.cpp -o build/mc5
+22.2s 54 g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -march=native tests/test_kernels.cpp src/kernels.cpp -o build/test_kernels
+22.2s 55 g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread tests/test_tokenizer.cpp src/tokenizer.cpp -o build/test_tokenizer
+22.2s 56 g++ -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -march=native tests/bench_kernels.cpp src/kernels.cpp -o build/bench_kernels
+22.2s 57 total 400
+22.2s 58 drwxr-xr-x 2 root root   4096 Dec  3 23:23 .
+22.2s 59 drwxrwxrwx 7 root root   4096 Dec  3 23:23 ..
+22.2s 60 -rwxr-xr-x 1 root root  22256 Dec  3 23:23 bench_kernels
+22.2s 61 -rwxr-xr-x 1 root root 250712 Dec  3 23:23 mc5
+22.2s 62 -rwxr-xr-x 1 root root  26832 Dec  3 23:23 test_kernels
+22.2s 63 -rwxr-xr-x 1 root root  93600 Dec  3 23:23 test_tokenizer
+22.2s 64 
+22.2s 65 [     21s] $ pip install -q transformers==5.25.1 2>&1 | tail -2
+44.4s 66 [     43s]   rc=0 22.2s
+44.4s 67 datasets 4.8.5 requires huggingface-hub<2.0,>=0.25.0, but you have huggingface-hub 2.5.0 which is incompatible.
+44.4s 68 gradio 6.30.0 requires pillow<13.0,>=8.0, but you have pillow 13.0.0 which is incompatible.
+44.4s 69 
+44.4s 70 [     43s] $ python -c 'import transformers,torch,numpy;print(transformers.__version__,torch.__version__,numpy.__version__)'
+50.4s 71 [     49s]   rc=0 6.0s
+50.4s 72 5.25.1 2.11.0+cpu 2.1.3
+50.4s 73 
+50.4s 74 [     49s] === stage download_hf
+50.5s 75 [     49s] [download_hf]                total        used        free      shared  buff/cache   available | Mem:           32098        1037       26422           1        5096       31061 | overlay         8.0T  5.6T  2.5T  70% / |
+50.9s 76 [     49s] HF current sha: 7fb38b9e63b56bf2bf9558a961bccca65fc2d2b6 pinned: 7fb38b9e63b56bf2bf9558a961bccca65fc2d2b6 same: True
+50.9s 77 [     49s] $ hf download openbmb/MiniCPM5-15B-A2.5B --revision 7fb38b9e63b56bf2bf9558a961bccca65fc2d2b6 --local-dir /root/w/hf 2>&1 | tail -3
+206.3s 78 [    205s]   rc=0 155.4s
+206.3s 79 
+206.3s 80 Fetching 16 files:   6%|▋         | 1/16 [00:00<00:02,  7.45it/s]
+206.3s 81 Fetching 16 files:  38%|███▊      | 6/16 [00:00<00:00, 28.92it/s]
+206.3s 82 Fetching 16 files:  62%|██████▎   | 10/16 [00:00<00:00, 20.73it/s]
+206.3s 83 Fetching 16 files:  62%|██████▎   | 10/16 [00:20<00:00, 20.73it/s]
+206.3s 84 Fetching 16 files:  69%|██████▉   | 11/16 [01:38<01:14, 14.91s/it]
+206.3s 85 Fetching 16 files:  75%|███████▌  | 12/16 [02:13<01:13, 18.42s/it]
+206.3s 86 Fetching 16 files:  88%|████████▊ | 14/16 [02:15<00:25, 12.68s/it]
+206.3s 87 Fetching 16 files:  88%|████████▊ | 14/16 [02:30<00:25, 12.68s/it]
+206.3s 88 Fetching 16 files:  94%|█████████▍| 15/16 [02:33<00:13, 13.71s/it]
+206.3s 89 Fetching 16 files: 100%|██████████| 16/16 [02:34<00:00, 10.77s/it]
+206.3s 90 Fetching 16 files: 100%|██████████| 16/16 [02:34<00:00,  9.63s/it]
+206.3s 91 [32m✓ Downloaded[0m
+206.3s 92 path: /root/w/hf
+206.3s 93 
+206.3s 94 [    205s] $ ls -la /root/w/hf; du -sh /root/w/hf
+206.3s 95 [    205s]   rc=0 0.0s
+206.3s 96 total 29314684
+206.3s 97 drwxr-xr-x 3 root root       4096 Dec  3 23:26 .
+206.3s 98 drwxr-xr-x 4 root root       4096 Dec  3 23:23 ..
+206.3s 99 drwxr-xr-x 3 root root       4096 Dec  3 23:23 .cache
+206.3s 100 -rw-r--r-- 1 root root       5862 Dec  3 23:23 chat_template.jinja
+206.3s 101 -rw-r--r-- 1 root root        946 Dec  3 23:23 config.json
+206.3s 102 -rw-r--r-- 1 root root        213 Dec  3 23:23 generation_config.json
+206.3s 103 -rw-r--r-- 1 root root       1519 Dec  3 23:23 .gitattributes
+206.3s 104 -rw-r--r-- 1 root root 5369024392 Dec  3 23:26 model-00000-of-00006.safetensors
+206.3s 105 -rw-r--r-- 1 root root 5369025600 Dec  3 23:26 model-00001-of-00006.safetensors
+206.3s 106 -rw-r--r-- 1 root root 5369026856 Dec  3 23:26 model-00002-of-00006.safetensors
+206.3s 107 -rw-r--r-- 1 root root 5369026952 Dec  3 23:25 model-00003-of-00006.safetensors
+206.3s 108 -rw-r--r-- 1 root root 5367946600 Dec  3 23:26 model-00004-of-00006.safetensors
+206.3s 109 -rw-r--r-- 1 root root 3162713760 Dec  3 23:25 model-00005-of-00006.safetensors
+206.3s 110 -rw-r--r-- 1 root root    1197133 Dec  3 23:23 model.safetensors.index.json
+206.3s 111 -rw-r--r-- 1 root root     100948 Dec  3 23:23 README-cn.md
+206.3s 112 -rw-r--r-- 1 root root     102953 Dec  3 23:23 README.md
+206.3s 113 -rw-r--r-- 1 root root        551 Dec  3 23:23 special_tokens_map.json
+206.3s 114 -rw-r--r-- 1 root root      94391 Dec  3 23:23 tokenizer_config.json
+206.3s 115 -rw-r--r-- 1 root root    9894271 Dec  3 23:23 tokenizer.json
+206.3s 116 28G	/root/w/hf
+206.3s 117 
+206.3s 118 [    205s] === stage prompts_ref
+206.3s 119 [    205s] [prompts_ref]                total        used        free      shared  buff/cache   available | Mem:           32098        1190        1847           1       29517       30907 | overlay         8.0T  5.6T  2.5T  70% / |
+207.2s 120 [    205s] prompts: 25 tokens: {'s00': 55, 's01': 65, 's02': 69, 's03': 135, 's04': 44, 's05': 57, 's06': 56, 's07': 61, 's08': 66, 's09': 24, 's10': 24, 's11': 67, 's12': 25, 's13': 22, 's14': 27, 's15': 26, 's16': 25, 's17': 27, 's18': 20, 's19': 47, 's20': 24, 's21': 24, 's22': 27, 's23': 19, 'long': 1500}
+208.1s 121 [    206s] tokenizer parity mismatches: 0 of 25
+208.1s 122 [    206s] $ python /root/w/kit/ref_stream.py /root/w/hf /kaggle/working/results/prompts.json /root/w/ref
+706.2s 123 [    705s]   rc=0 498.1s
+706.2s 124 [ref] layer 0 done 10s
+706.2s 125 [ref] layer 1 done 29s
+706.2s 126 [ref] layer 2 done 47s
+706.2s 127 [ref] layer 3 done 65s
+706.2s 128 [ref] layer 4 done 79s
+706.2s 129 [ref] layer 5 done 92s
+706.2s 130 [ref] layer 6 done 105s
+706.2s 131 [ref] layer 7 done 120s
+706.2s 132 [ref] layer 8 done 133s
+706.2s 133 [ref] layer 9 done 145s
+706.2s 134 [ref] layer 10 done 162s
+706.2s 135 [ref] layer 11 done 179s
+706.2s 136 [ref] layer 12 done 197s
+706.2s 137 [ref] layer 13 done 215s
+706.2s 138 [ref] layer 14 done 231s
+706.2s 139 [ref] layer 15 done 248s
+706.2s 140 [ref] layer 16 done 265s
+706.2s 141 [ref] layer 17 done 282s
+706.2s 142 [ref] layer 18 done 299s
+706.2s 143 [ref] layer 19 done 317s
+706.2s 144 [ref] layer 20 done 334s
+706.2s 145 [ref] layer 21 done 352s
+706.2s 146 [ref] layer 22 done 369s
+706.2s 147 [ref] layer 23 done 387s
+706.2s 148 [ref] layer 24 done 404s
+706.2s 149 [ref] layer 25 done 421s
+706.2s 150 [ref] layer 26 done 439s
+706.2s 151 [ref] layer 27 done 457s
+706.2s 152 [ref] done 476s
+706.2s 153 [transformers] You tried to access the `ExpertsInterface` with a `config._experts_implementation` set to `None`. This is expected if you use an Expert Module as a standalone Module. If this is not the case, something went wrong with the dispatch of `config._experts_implementation`
+706.2s 154 
+706.5s 155 [    705s] === stage mc5_bf16
+706.6s 156 [    705s] [mc5_bf16]                total        used        free      shared  buff/cache   available | Mem:           32098        1322        3895           1       27337       30775 | overlay         8.0T  5.6T  2.5T  70% / |
+706.6s 157 [    705s] $ cd /root/w/kit/mc5 && python tools/convert.py /root/w/hf /root/w/bf16.mc5 --experts bf16 --trunk bf16 2>&1 | tr '\r' '\n' | grep -v 'experts: layer' | tail -4
+1183.8s 158 [   1182s]   rc=0 477.3s
+1183.8s 159 [mc5] 28 layers, 27 MoE x 160 experts, expert block 6.29 MB (bf16), trunk bf16, file 30.03 GB
+1183.8s 160 
+1183.8s 161 [mc5] wrote /root/w/bf16.mc5 (tokenizer embedded)
+1183.8s 162 
+1183.8s 163 [   1182s] $ ls -la /root/w/bf16.mc5
+1183.9s 164 [   1182s]   rc=0 0.0s
+1183.9s 165 -rw-r--r-- 1 root root 30033084416 Dec  3 23:42 /root/w/bf16.mc5
+1183.9s 166 
+1518.7s 167 [   1517s]   bf16_kvf32 s00: n=55 top1=1.0000 kl_mean=2.62e-05 kl_max=8.92e-04 maxabs=0.496 (333.5s)
+1809.6s 168 [   1808s]   bf16_kvf32 s01: n=65 top1=1.0000 kl_mean=8.42e-06 kl_max=4.40e-04 maxabs=0.397 (289.3s)
+2086.0s 169 [   2084s]   bf16_kvf32 s02: n=69 top1=1.0000 kl_mean=5.78e-05 kl_max=2.05e-03 maxabs=0.582 (274.7s)
+2499.5s 170 [   2498s]   bf16_kvf32 s03: n=135 top1=1.0000 kl_mean=1.47e-05 kl_max=1.79e-03 maxabs=1.13 (410.2s)
+2658.7s 171 [   2657s]   bf16_kvf32 s04: n=44 top1=1.0000 kl_mean=3.36e-08 kl_max=3.99e-07 maxabs=1.05 (158.4s)
+2841.3s 172 [   2840s]   bf16_kvf32 s05: n=57 top1=1.0000 kl_mean=7.59e-05 kl_max=1.39e-03 maxabs=1.34 (181.6s)
+3004.0s 173 [   3002s]   bf16_kvf32 s06: n=56 top1=1.0000 kl_mean=1.02e-04 kl_max=2.41e-03 maxabs=1.14 (161.7s)
+3240.1s 174 [   3238s]   bf16_kvf32 s07: n=61 top1=0.9836 kl_mean=9.45e-03 kl_max=5.74e-01 maxabs=3.96 (235.0s)
+3481.4s 175 [   3480s]   bf16_kvf32 s08: n=66 top1=1.0000 kl_mean=3.09e-05 kl_max=1.93e-03 maxabs=0.823 (240.2s)
+3630.6s 176 [   3629s]   bf16_kvf32 s09: n=24 top1=1.0000 kl_mean=6.46e-05 kl_max=1.30e-03 maxabs=0.476 (148.9s)
+3768.3s 177 [   3767s]   bf16_kvf32 s10: n=24 top1=1.0000 kl_mean=1.42e-08 kl_max=6.04e-08 maxabs=0.00701 (137.3s)
+3986.2s 178 [   3985s]   bf16_kvf32 s11: n=67 top1=1.0000 kl_mean=1.29e-03 kl_max=4.58e-02 maxabs=1.64 (216.6s)
+4125.4s 179 [   4124s]   bf16_kvf32 s12: n=25 top1=1.0000 kl_mean=3.76e-08 kl_max=6.54e-07 maxabs=0.00701 (138.8s)
+4257.9s 180 [   4256s]   bf16_kvf32 s13: n=22 top1=1.0000 kl_mean=3.28e-04 kl_max=3.09e-03 maxabs=0.818 (132.1s)
+4401.7s 181 [   4400s]   bf16_kvf32 s14: n=27 top1=1.0000 kl_mean=7.06e-06 kl_max=1.85e-04 maxabs=0.348 (143.4s)
+4575.2s 182 [   4573s]   bf16_kvf32 s15: n=26 top1=1.0000 kl_mean=2.27e-08 kl_max=2.35e-07 maxabs=0.00701 (173.0s)
+4733.7s 183 [   4732s]   bf16_kvf32 s16: n=25 top1=1.0000 kl_mean=1.83e-08 kl_max=7.51e-08 maxabs=0.00701 (158.1s)
+4902.2s 184 [   4900s]   bf16_kvf32 s17: n=27 top1=1.0000 kl_mean=1.57e-08 kl_max=1.87e-07 maxabs=0.00701 (168.0s)
+5045.6s 185 [   5044s]   bf16_kvf32 s18: n=20 top1=1.0000 kl_mean=1.54e-08 kl_max=6.51e-08 maxabs=0.00701 (143.1s)
+5205.3s 186 [   5204s]   bf16_kvf32 s19: n=47 top1=1.0000 kl_mean=1.64e-08 kl_max=1.59e-07 maxabs=0.00701 (158.4s)
+5376.4s 187 [   5375s]   bf16_kvf32 s20: n=24 top1=1.0000 kl_mean=2.13e-05 kl_max=4.91e-04 maxabs=1.6 (170.7s)
+5511.0s 188 [   5509s]   bf16_kvf32 s21: n=24 top1=1.0000 kl_mean=3.50e-05 kl_max=8.38e-04 maxabs=0.222 (134.3s)
+5620.8s 189 [   5619s]   bf16_kvf32 s22: n=27 top1=1.0000 kl_mean=1.51e-08 kl_max=8.25e-08 maxabs=0.00701 (109.3s)
+5774.1s 190 [   5772s]   bf16_kvf32 s23: n=19 top1=1.0000 kl_mean=1.24e-08 kl_max=6.08e-08 maxabs=0.208 (153.1s)
+10243.0s 191 [  10241s]   bf16_kvf32 long: n=1500 top1=0.9980 kl_mean=1.35e-04 kl_max=1.34e-02 maxabs=3.2 (4445.4s)
+10243.1s 192 [  10241s] SUMMARY mc5 bf16_kvf32: top1=99.8423% kl_mean=3.530e-04 kl_max=5.743e-01 maxabs=3.96 pos=2536
+10484.4s 193 [  10483s]   bf16_kvf16 s00: n=55 top1=1.0000 kl_mean=8.46e-05 kl_max=1.13e-03 maxabs=0.702 (240.3s)
+10682.2s 194 [  10681s]   bf16_kvf16 s01: n=65 top1=1.0000 kl_mean=1.59e-04 kl_max=3.32e-03 maxabs=1.76 (196.8s)
+11179.7s 195 [  11178s]   bf16_kvf16 s03: n=135 top1=0.9926 kl_mean=1.28e-03 kl_max=6.04e-02 maxabs=2.71 (494.7s)
+15793.7s 196 [  15792s]   bf16_kvf16 long: n=1500 top1=0.9907 kl_mean=4.56e-04 kl_max=1.52e-02 maxabs=5.64 (4588.6s)
+15793.7s 197 [  15792s] SUMMARY mc5 bf16_kvf16: top1=99.1453% kl_mean=4.966e-04 kl_max=6.040e-02 maxabs=5.64 pos=1755
+16301.6s 198 [  16300s]   bf16_decode s00: n=55 top1=1.0000 kl_mean=2.62e-05 kl_max=8.92e-04 maxabs=0.496 (506.7s)
+17118.9s 199 [  17117s]   bf16_decode s03: n=135 top1=1.0000 kl_mean=1.47e-05 kl_max=1.79e-03 maxabs=1.13 (814.8s)
+17335.1s 200 [  17333s]   bf16_decode s09: n=24 top1=1.0000 kl_mean=6.46e-05 kl_max=1.30e-03 maxabs=0.476 (215.9s)
+17335.1s 201 [  17333s] SUMMARY mc5 bf16_decode: top1=100.0000% kl_mean=2.325e-05 kl_max=1.789e-03 maxabs=1.13 pos=214
+17337.9s 202 [  17336s] === stage mc5_q8
+17338.1s 203 [  17336s] [mc5_q8]                total        used        free      shared  buff/cache   available | Mem:           32098         992       15607           1       15956       31106 | overlay         8.0T  5.6T  2.5T  70% / |
+17338.1s 204 [  17336s] $ cd /root/w/kit/mc5 && python tools/convert.py /root/w/hf /root/w/q8.mc5 --experts q8_0 --trunk q8_0 2>&1 | tr '\r' '\n' | grep -v 'experts: layer' | tail -4
+17754.9s 205 [  17753s]   rc=0 416.8s
+17754.9s 206 [mc5] 28 layers, 27 MoE x 160 experts, expert block 3.34 MB (q8_0), trunk q8_0, file 15.98 GB
+17754.9s 207 
+17754.9s 208 [mc5] wrote /root/w/q8.mc5 (tokenizer embedded)
+17754.9s 209 
+17754.9s 210 [  17753s] $ ls -la /root/w/q8.mc5
+17755.1s 211 [  17753s]   rc=0 0.2s
+17755.1s 212 -rw-r--r-- 1 root root 15976591360 Dec  4 04:18 /root/w/q8.mc5
+17755.1s 213 
+17938.5s 214 [  17937s]   q8 s00: n=55 top1=0.9818 kl_mean=1.34e-02 kl_max=2.09e-01 maxabs=3.43 (182.5s)
+17975.2s 215 [  17973s]   q8 s01: n=65 top1=0.9846 kl_mean=5.61e-03 kl_max=1.55e-01 maxabs=2.73 (35.4s)
+18015.4s 216 [  18014s]   q8 s02: n=69 top1=1.0000 kl_mean=1.81e-03 kl_max=3.00e-02 maxabs=2.29 (39.1s)
+18149.5s 217 [  18148s]   q8 s03: n=135 top1=0.9704 kl_mean=7.08e-03 kl_max=1.32e-01 maxabs=3.63 (131.5s)
+18176.2s 218 [  18174s]   q8 s04: n=44 top1=0.9318 kl_mean=1.32e-01 kl_max=4.96e+00 maxabs=10 (26.0s)
+18195.9s 219 [  18194s]   q8 s05: n=57 top1=0.9474 kl_mean=7.34e-03 kl_max=1.50e-01 maxabs=3.45 (18.7s)
+18208.6s 220 [  18207s]   q8 s06: n=56 top1=1.0000 kl_mean=6.11e-03 kl_max=1.37e-01 maxabs=2.84 (11.7s)
+18220.2s 221 [  18218s]   q8 s07: n=61 top1=0.9836 kl_mean=1.76e-02 kl_max=8.91e-01 maxabs=3.31 (10.4s)
+18233.0s 222 [  18231s]   q8 s08: n=66 top1=1.0000 kl_mean=2.73e-03 kl_max=6.96e-02 maxabs=2.07 (11.6s)
+18237.8s 223 [  18236s]   q8 s09: n=24 top1=1.0000 kl_mean=2.29e-03 kl_max=1.52e-02 maxabs=4.18 (4.5s)
+18242.1s 224 [  18240s]   q8 s10: n=24 top1=0.9583 kl_mean=3.19e-03 kl_max=1.41e-02 maxabs=1.87 (3.9s)
+18251.8s 225 [  18250s]   q8 s11: n=67 top1=0.9851 kl_mean=1.12e-02 kl_max=1.16e-01 maxabs=3.13 (8.4s)
+18257.0s 226 [  18255s]   q8 s12: n=25 top1=1.0000 kl_mean=5.58e-03 kl_max=7.42e-02 maxabs=1.49 (4.8s)
+18260.6s 227 [  18259s]   q8 s13: n=22 top1=0.9545 kl_mean=8.50e-03 kl_max=5.91e-02 maxabs=2.45 (3.3s)
+18265.1s 228 [  18263s]   q8 s14: n=27 top1=1.0000 kl_mean=7.06e-03 kl_max=9.88e-02 maxabs=3.04 (4.1s)
+18269.0s 229 [  18267s]   q8 s15: n=26 top1=0.9615 kl_mean=6.97e-03 kl_max=4.97e-02 maxabs=1.84 (3.5s)
+18272.8s 230 [  18271s]   q8 s16: n=25 top1=0.9200 kl_mean=4.37e-03 kl_max=3.40e-02 maxabs=2.12 (3.5s)
+18276.9s 231 [  18275s]   q8 s17: n=27 top1=1.0000 kl_mean=3.00e-03 kl_max=2.43e-02 maxabs=5.04 (3.6s)
+18280.1s 232 [  18278s]   q8 s18: n=20 top1=1.0000 kl_mean=4.57e-03 kl_max=1.70e-02 maxabs=2.7 (2.9s)
+18286.6s 233 [  18285s]   q8 s19: n=47 top1=1.0000 kl_mean=1.05e-02 kl_max=1.48e-01 maxabs=3.46 (5.6s)
+18290.1s 234 [  18288s]   q8 s20: n=24 top1=1.0000 kl_mean=2.60e-03 kl_max=1.54e-02 maxabs=2.11 (3.3s)
+18293.8s 235 [  18292s]   q8 s21: n=24 top1=1.0000 kl_mean=3.88e-03 kl_max=3.56e-02 maxabs=3.27 (3.3s)
+18297.9s 236 [  18296s]   q8 s22: n=27 top1=1.0000 kl_mean=5.34e-03 kl_max=6.13e-02 maxabs=3.02 (3.6s)
+18300.9s 237 [  18299s]   q8 s23: n=19 top1=1.0000 kl_mean=1.93e-03 kl_max=1.12e-02 maxabs=4.06 (2.8s)
+18539.0s 238 [  18537s]   q8 long: n=1500 top1=0.9687 kl_mean=4.11e-03 kl_max=7.43e-02 maxabs=9.97 (215.8s)
+18539.1s 239 [  18537s] SUMMARY mc5 q8: top1=97.3975% kl_mean=7.435e-03 kl_max=4.962e+00 maxabs=10 pos=2536
+18541.2s 240 [  18540s] === stage mc5_q4
+18541.3s 241 [  18540s] [mc5_q4]                total        used        free      shared  buff/cache   available | Mem:           32098        1110       21041           1       10403       30988 | overlay         8.0T  5.6T  2.5T  70% / |
+18541.3s 242 [  18540s] $ cd /root/w/kit/mc5 && python tools/convert.py /root/w/hf /root/w/q4q8t.mc5 --experts q4_0 --trunk q8_0 2>&1 | tr '\r' '\n' | grep -v 'experts: layer' | tail -4
+19503.0s 243 [  19501s]   rc=0 961.7s
+19503.0s 244 [mc5] 28 layers, 27 MoE x 160 experts, expert block 1.77 MB (q4_0), trunk q8_0, file 9.18 GB
+19503.0s 245 
+19503.0s 246 [mc5] wrote /root/w/q4q8t.mc5 (tokenizer embedded)
+19503.0s 247 
+19503.0s 248 [  19501s] $ ls -la /root/w/q4q8t.mc5
+19503.0s 249 [  19501s]   rc=0 0.0s
+19503.0s 250 -rw-r--r-- 1 root root 9181818880 Dec  4 04:47 /root/w/q4q8t.mc5
+19503.0s 251 
+19629.0s 252 [  19627s]   q4_q8trunk s00: n=55 top1=0.9091 kl_mean=8.53e-02 kl_max=1.11e+00 maxabs=9.35 (125.0s)
+19652.1s 253 [  19650s]   q4_q8trunk s01: n=65 top1=0.9077 kl_mean=3.79e-02 kl_max=7.12e-01 maxabs=4.38 (21.8s)
+19669.9s 254 [  19668s]   q4_q8trunk s02: n=69 top1=0.9855 kl_mean=1.84e-02 kl_max=5.74e-01 maxabs=4.55 (16.5s)
+19691.2s 255 [  19690s]   q4_q8trunk s03: n=135 top1=0.9481 kl_mean=3.80e-02 kl_max=8.67e-01 maxabs=6.64 (18.8s)
+19698.6s 256 [  19697s]   q4_q8trunk s04: n=44 top1=0.9091 kl_mean=1.17e-01 kl_max=3.25e+00 maxabs=7.02 (6.6s)
+19707.1s 257 [  19705s]   q4_q8trunk s05: n=57 top1=0.9123 kl_mean=2.98e-02 kl_max=1.02e+00 maxabs=4.98 (7.5s)
+19714.7s 258 [  19713s]   q4_q8trunk s06: n=56 top1=0.8929 kl_mean=2.70e-02 kl_max=2.83e-01 maxabs=4.51 (6.7s)
+19723.0s 259 [  19721s]   q4_q8trunk s07: n=61 top1=0.9344 kl_mean=6.81e-02 kl_max=2.79e+00 maxabs=6.14 (7.2s)
+19732.0s 260 [  19730s]   q4_q8trunk s08: n=66 top1=0.9545 kl_mean=3.40e-02 kl_max=4.95e-01 maxabs=7.84 (7.7s)
+19735.3s 261 [  19734s]   q4_q8trunk s09: n=24 top1=0.9583 kl_mean=1.20e-02 kl_max=5.90e-02 maxabs=5.21 (3.0s)
+19738.6s 262 [  19737s]   q4_q8trunk s10: n=24 top1=0.9167 kl_mean=1.41e-02 kl_max=5.44e-02 maxabs=4.7 (3.0s)
+19747.4s 263 [  19746s]   q4_q8trunk s11: n=67 top1=0.8806 kl_mean=7.45e-02 kl_max=2.47e+00 maxabs=6.23 (7.5s)
+19750.9s 264 [  19749s]   q4_q8trunk s12: n=25 top1=0.9200 kl_mean=2.06e-02 kl_max=1.66e-01 maxabs=4.77 (3.2s)
+19754.1s 265 [  19752s]   q4_q8trunk s13: n=22 top1=0.8182 kl_mean=1.01e-01 kl_max=1.86e+00 maxabs=4.51 (2.8s)
+19757.8s 266 [  19756s]   q4_q8trunk s14: n=27 top1=0.9259 kl_mean=4.72e-02 kl_max=8.95e-01 maxabs=4.51 (3.3s)
+19761.4s 267 [  19760s]   q4_q8trunk s15: n=26 top1=0.9615 kl_mean=2.18e-02 kl_max=1.75e-01 maxabs=4.02 (3.1s)
+19764.8s 268 [  19763s]   q4_q8trunk s16: n=25 top1=0.9200 kl_mean=1.63e-02 kl_max=7.49e-02 maxabs=4.7 (3.1s)
+19768.5s 269 [  19767s]   q4_q8trunk s17: n=27 top1=0.9630 kl_mean=9.73e-03 kl_max=7.69e-02 maxabs=5.41 (3.3s)
+19771.3s 270 [  19770s]   q4_q8trunk s18: n=20 top1=0.9000 kl_mean=2.05e-02 kl_max=6.88e-02 maxabs=5.74 (2.5s)
+19777.5s 271 [  19776s]   q4_q8trunk s19: n=47 top1=0.9787 kl_mean=3.19e-02 kl_max=3.01e-01 maxabs=5.29 (5.3s)
+19780.8s 272 [  19779s]   q4_q8trunk s20: n=24 top1=0.9583 kl_mean=1.26e-02 kl_max=1.12e-01 maxabs=4.8 (3.0s)
+19784.2s 273 [  19782s]   q4_q8trunk s21: n=24 top1=0.8750 kl_mean=1.90e-02 kl_max=2.41e-01 maxabs=5.13 (3.0s)
+19787.9s 274 [  19786s]   q4_q8trunk s22: n=27 top1=0.8889 kl_mean=1.59e-02 kl_max=1.52e-01 maxabs=4.49 (3.3s)
+19790.6s 275 [  19789s]   q4_q8trunk s23: n=19 top1=0.9474 kl_mean=1.31e-02 kl_max=6.38e-02 maxabs=4.6 (2.4s)
+19997.9s 276 [  19996s]   q4_q8trunk long: n=1500 top1=0.9333 kl_mean=2.67e-02 kl_max=5.26e-01 maxabs=9.19 (186.7s)
+19997.9s 277 [  19996s] SUMMARY mc5 q4_q8trunk: top1=93.0994% kl_mean=3.255e-02 kl_max=3.252e+00 maxabs=9.35 pos=2536
+19997.9s 278 [  19996s] $ cd /root/w/kit/mc5 && python tools/convert.py /root/w/hf /root/w/q4t.mc5 --experts q4_0 --trunk q4_0 2>&1 | tr '\r' '\n' | grep -v 'experts: layer' | tail -4
+21062.4s 279 [  21061s]   rc=0 1064.5s
+21062.4s 280 [mc5] 28 layers, 27 MoE x 160 experts, expert block 1.77 MB (q4_0), trunk q4_0, file 8.48 GB
+21062.4s 281 
+21062.4s 282 [mc5] wrote /root/w/q4t.mc5 (tokenizer embedded)
+21062.4s 283 
+21062.4s 284 [  21061s] $ ls -la /root/w/q4t.mc5
+21062.5s 285 [  21061s]   rc=0 0.0s
+21062.5s 286 -rw-r--r-- 1 root root 8479797248 Dec  4 05:13 /root/w/q4t.mc5
+21062.5s 287 
+21171.4s 288 [  21170s]   q4_q4trunk s00: n=55 top1=0.7273 kl_mean=4.12e-01 kl_max=3.77e+00 maxabs=11.9 (107.9s)
+21195.8s 289 [  21194s]   q4_q4trunk s01: n=65 top1=0.7846 kl_mean=3.26e-01 kl_max=9.81e+00 maxabs=11.8 (23.2s)
+21214.4s 290 [  21213s]   q4_q4trunk s02: n=69 top1=0.8696 kl_mean=2.83e-01 kl_max=7.12e+00 maxabs=11.1 (17.4s)
+21236.5s 291 [  21235s]   q4_q4trunk s03: n=135 top1=0.7926 kl_mean=3.63e-01 kl_max=4.88e+00 maxabs=13.8 (19.6s)
+21243.5s 292 [  21242s]   q4_q4trunk s04: n=44 top1=0.7727 kl_mean=6.32e-01 kl_max=1.54e+01 maxabs=13.9 (6.3s)
+21252.4s 293 [  21251s]   q4_q4trunk s05: n=57 top1=0.8596 kl_mean=1.81e-01 kl_max=2.46e+00 maxabs=8.99 (7.8s)
+21260.3s 294 [  21259s]   q4_q4trunk s06: n=56 top1=0.7857 kl_mean=2.20e-01 kl_max=2.08e+00 maxabs=11.1 (7.0s)
+21268.9s 295 [  21267s]   q4_q4trunk s07: n=61 top1=0.8033 kl_mean=1.84e-01 kl_max=1.41e+00 maxabs=10.3 (7.5s)
+21277.9s 296 [  21276s]   q4_q4trunk s08: n=66 top1=0.8636 kl_mean=1.80e-01 kl_max=3.17e+00 maxabs=12.1 (7.9s)
+21281.3s 297 [  21280s]   q4_q4trunk s09: n=24 top1=0.7917 kl_mean=1.52e-01 kl_max=8.04e-01 maxabs=13.4 (3.1s)
+21284.8s 298 [  21283s]   q4_q4trunk s10: n=24 top1=0.7917 kl_mean=2.77e-01 kl_max=2.54e+00 maxabs=8.76 (3.1s)
+21293.9s 299 [  21292s]   q4_q4trunk s11: n=67 top1=0.7463 kl_mean=4.51e-01 kl_max=5.66e+00 maxabs=18.3 (7.8s)
+21297.4s 300 [  21296s]   q4_q4trunk s12: n=25 top1=0.8800 kl_mean=1.18e-01 kl_max=9.58e-01 maxabs=9.5 (3.2s)
+21300.5s 301 [  21299s]   q4_q4trunk s13: n=22 top1=0.7727 kl_mean=5.01e-01 kl_max=5.62e+00 maxabs=10.7 (2.8s)
+21304.5s 302 [  21303s]   q4_q4trunk s14: n=27 top1=0.7778 kl_mean=4.49e-01 kl_max=6.54e+00 maxabs=12.6 (3.5s)
+21308.1s 303 [  21306s]   q4_q4trunk s15: n=26 top1=0.7692 kl_mean=3.03e-01 kl_max=4.08e+00 maxabs=9.72 (3.3s)
+21311.7s 304 [  21310s]   q4_q4trunk s16: n=25 top1=0.7600 kl_mean=2.99e-01 kl_max=3.87e+00 maxabs=10.8 (3.2s)
+21315.5s 305 [  21314s]   q4_q4trunk s17: n=27 top1=0.8148 kl_mean=1.28e-01 kl_max=6.52e-01 maxabs=13.6 (3.4s)
+21318.4s 306 [  21317s]   q4_q4trunk s18: n=20 top1=0.8000 kl_mean=5.26e-01 kl_max=5.44e+00 maxabs=10.1 (2.6s)
+21324.9s 307 [  21323s]   q4_q4trunk s19: n=47 top1=0.7872 kl_mean=3.88e-01 kl_max=5.26e+00 maxabs=10.3 (5.6s)
+21328.2s 308 [  21326s]   q4_q4trunk s20: n=24 top1=0.6667 kl_mean=4.44e-01 kl_max=3.47e+00 maxabs=10.8 (3.1s)
+21331.7s 309 [  21330s]   q4_q4trunk s21: n=24 top1=0.7917 kl_mean=1.83e-01 kl_max=9.83e-01 maxabs=10.6 (3.1s)
+21335.5s 310 [  21334s]   q4_q4trunk s22: n=27 top1=0.8148 kl_mean=1.27e-01 kl_max=5.14e-01 maxabs=8.76 (3.4s)
+21338.3s 311 [  21337s]   q4_q4trunk s23: n=19 top1=0.7895 kl_mean=3.37e-01 kl_max=3.12e+00 maxabs=12.7 (2.5s)
+21637.5s 312 [  21636s]   q4_q4trunk long: n=1500 top1=0.8367 kl_mean=1.83e-01 kl_max=7.38e+00 maxabs=12.6 (277.7s)
+21637.5s 313 [  21636s] SUMMARY mc5 q4_q4trunk: top1=82.0189% kl_mean=2.365e-01 kl_max=1.544e+01 maxabs=18.3 pos=2536
+21637.5s 314 [  21636s] === stage drop_hf
+21637.6s 315 [  21636s] [drop_hf]                total        used        free      shared  buff/cache   available | Mem:           32098        1093        3828           1       27633       31005 | overlay         8.0T  5.6T  2.5T  70% / |
+21638.4s 316 [  21637s] [after drop]                total        used        free      shared  buff/cache   available | Mem:           32098        1107        4394           1       27053       30991 | overlay         8.0T  5.6T  2.5T  70% / |
+21638.4s 317 [  21637s] === stage mc5_speed_routing
+21638.4s 318 [  21637s] [mc5_speed_routing]                total        used        free      shared  buff/cache   available | Mem:           32098        1107        4394           1       27053       30991 | overlay         8.0T  5.6T  2.5T  70% / |
+21638.4s 319 [  21637s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 1.2G
+21660.7s 320 [  21659s]   rc=0 22.3s
+21660.7s 321 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21660.7s 322 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (248 slots)
+21660.7s 323 memory: trunk 675.2 MB resident, expert cache 438.8 MB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21660.7s 324 loaded in 0.89s
+21660.7s 325 
+21660.7s 326 [prefill 22 tok in 7.61s = 2.9 tok/s | decode 32 tok in 12.72s = 2.52 tok/s | peak RSS 1.23 GB]
+21660.7s 327 [experts stream(O_DIRECT): 13824 requests | hit 0.0% | prefetch-hit 65.1% | late 2.1% | miss 32.8% | read 32.77 GB (1.02 GB/token) | I/O stall 5.57s]
+21660.7s 328 [router lookahead recall 69.2% (9562/13824) | prefetches 13987, evicted unused 4481, throttled 0]
+21660.7s 329 [time: attention 2.18s, moe 9.78s, dense 0.13s, lm_head 0.39s]
+21660.7s 330 
+21660.7s 331 [  21659s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 2G
+21676.5s 332 [  21675s]   rc=0 15.8s
+21676.5s 333 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21676.5s 334 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (687 slots)
+21676.5s 335 memory: trunk 675.2 MB resident, expert cache 1.22 GB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21676.5s 336 loaded in 0.74s
+21676.5s 337 
+21676.5s 338 [prefill 22 tok in 3.76s = 5.9 tok/s | decode 32 tok in 10.24s = 3.12 tok/s | peak RSS 2.01 GB]
+21676.5s 339 [experts stream(O_DIRECT): 13824 requests | hit 3.3% | prefetch-hit 65.5% | late 1.2% | miss 30.0% | read 31.40 GB (981.1 MB/token) | I/O stall 3.41s]
+21676.5s 340 [router lookahead recall 69.2% (9562/13824) | prefetches 13599, evicted unused 4012, throttled 0]
+21676.5s 341 [time: attention 2.13s, moe 7.36s, dense 0.13s, lm_head 0.36s]
+21676.5s 342 
+21676.5s 343 [  21675s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 4G
+21689.2s 344 [  21688s]   rc=0 12.8s
+21689.2s 345 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21689.2s 346 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (1815 slots)
+21689.2s 347 memory: trunk 675.2 MB resident, expert cache 3.21 GB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21689.2s 348 loaded in 0.53s
+21689.2s 349 
+21689.2s 350 [prefill 22 tok in 4.63s = 4.8 tok/s | decode 32 tok in 6.62s = 4.84 tok/s | peak RSS 4.00 GB]
+21689.2s 351 [experts stream(O_DIRECT): 13824 requests | hit 72.2% | prefetch-hit 18.3% | late 0.1% | miss 9.5% | read 9.31 GB (290.8 MB/token) | I/O stall 1.05s]
+21689.2s 352 [router lookahead recall 69.2% (9562/13824) | prefetches 3948, evicted unused 961, throttled 0]
+21689.2s 353 [time: attention 1.97s, moe 3.91s, dense 0.14s, lm_head 0.36s]
+21689.2s 354 
+21689.2s 355 [  21688s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 6G
+21700.3s 356 [  21699s]   rc=0 11.1s
+21700.3s 357 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21700.3s 358 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (2945 slots)
+21700.3s 359 memory: trunk 675.2 MB resident, expert cache 5.21 GB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21700.3s 360 loaded in 0.54s
+21700.3s 361 
+21700.3s 362 [prefill 22 tok in 4.33s = 5.1 tok/s | decode 32 tok in 5.20s = 6.15 tok/s | peak RSS 6.00 GB]
+21700.3s 363 [experts stream(O_DIRECT): 13824 requests | hit 94.5% | prefetch-hit 3.5% | late 0.0% | miss 2.1% | read 2.01 GB (62.8 MB/token) | I/O stall 0.30s]
+21700.3s 364 [router lookahead recall 69.2% (9562/13824) | prefetches 850, evicted unused 29, throttled 0]
+21700.3s 365 [time: attention 1.64s, moe 2.91s, dense 0.09s, lm_head 0.36s]
+21700.3s 366 
+21700.3s 367 [  21699s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 2G
+21721.7s 368 [  21720s]   rc=0 21.3s
+21721.7s 369 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21721.7s 370 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (687 slots)
+21721.7s 371 memory: trunk 675.2 MB resident, expert cache 1.22 GB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21721.7s 372 loaded in 0.53s
+21721.7s 373 
+21721.7s 374 [prefill 22 tok in 5.06s = 4.4 tok/s | decode 32 tok in 14.59s = 2.19 tok/s | peak RSS 2.01 GB]
+21721.7s 375 [experts stream(O_DIRECT): 13824 requests | hit 8.1% | prefetch-hit 2.6% | late 0.1% | miss 89.2% | read 27.04 GB (844.9 MB/token) | I/O stall 7.83s]
+21721.7s 376 [router lookahead recall 12.9% (581/4496) | prefetches 2953, evicted unused 2580, throttled 583]
+21721.7s 377 [time: attention 2.03s, moe 11.82s, dense 0.12s, lm_head 0.45s]
+21721.7s 378 
+21721.7s 379 [  21720s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 6G
+21737.5s 380 [  21736s]   rc=0 15.9s
+21737.5s 381 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21737.5s 382 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (2945 slots)
+21737.5s 383 memory: trunk 675.2 MB resident, expert cache 5.21 GB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21737.5s 384 loaded in 0.55s
+21737.5s 385 
+21737.5s 386 [prefill 22 tok in 7.02s = 3.1 tok/s | decode 32 tok in 7.25s = 4.42 tok/s | peak RSS 6.00 GB]
+21737.5s 387 [experts stream(O_DIRECT): 13824 requests | hit 61.9% | prefetch-hit 3.6% | late 0.0% | miss 34.5% | read 9.73 GB (304.1 MB/token) | I/O stall 2.63s]
+21737.5s 388 [router lookahead recall 12.9% (581/4496) | prefetches 734, evicted unused 237, throttled 583]
+21737.5s 389 [time: attention 1.36s, moe 5.36s, dense 0.09s, lm_head 0.36s]
+21737.5s 390 
+21737.5s 391 [  21736s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode mmap
+21749.7s 392 [  21748s]   rc=0 12.2s
+21749.7s 393 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21749.7s 394 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: mmap
+21749.7s 395 memory: trunk mmap resident, expert cache page cache, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21749.7s 396 loaded in 0.04s
+21749.7s 397 
+21749.7s 398 [prefill 22 tok in 5.59s = 3.9 tok/s | decode 32 tok in 5.39s = 5.93 tok/s | peak RSS 6.44 GB]
+21749.7s 399 [experts mmap: 13824 requests | hit 100.0% | prefetch-hit 0.0% | late 0.0% | miss 0.0% | read 0 KB (0 KB/token) | I/O stall 0.00s]
+21749.7s 400 [router lookahead recall 69.2% (9562/13824) | prefetches 0, evicted unused 0, throttled 0]
+21749.7s 401 [time: attention 1.37s, moe 3.00s, dense 0.08s, lm_head 0.36s]
+21749.7s 402 
+21749.7s 403 [  21748s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode mmap
+21758.2s 404 [  21756s]   rc=0 8.4s
+21758.2s 405 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21758.2s 406 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: mmap
+21758.2s 407 memory: trunk mmap resident, expert cache page cache, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21758.2s 408 loaded in 0.04s
+21758.2s 409 
+21758.2s 410 [prefill 22 tok in 2.43s = 9.1 tok/s | decode 32 tok in 4.76s = 6.72 tok/s | peak RSS 6.44 GB]
+21758.2s 411 [experts mmap: 13824 requests | hit 100.0% | prefetch-hit 0.0% | late 0.0% | miss 0.0% | read 0 KB (0 KB/token) | I/O stall 0.00s]
+21758.2s 412 [router lookahead recall 69.2% (9562/13824) | prefetches 0, evicted unused 0, throttled 0]
+21758.2s 413 [time: attention 1.29s, moe 2.51s, dense 0.08s, lm_head 0.36s]
+21758.2s 414 
+21758.2s 415 [  21756s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode mmap --prefetch-depth 0
+21765.8s 416 [  21764s]   rc=0 7.7s
+21765.8s 417 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21765.8s 418 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: mmap
+21765.8s 419 memory: trunk mmap resident, expert cache page cache, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21765.8s 420 loaded in 0.04s
+21765.8s 421 
+21765.8s 422 [prefill 22 tok in 2.33s = 9.4 tok/s | decode 32 tok in 4.14s = 7.73 tok/s | peak RSS 6.44 GB]
+21765.8s 423 [experts mmap: 13824 requests | hit 100.0% | prefetch-hit 0.0% | late 0.0% | miss 0.0% | read 0 KB (0 KB/token) | I/O stall 0.00s]
+21765.8s 424 [time: attention 1.18s, moe 2.50s, dense 0.09s, lm_head 0.36s]
+21765.8s 425 
+21765.8s 426 [  21764s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 6G --prefetch-depth 0
+21777.8s 427 [  21776s]   rc=0 12.0s
+21777.8s 428 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21777.8s 429 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (2945 slots)
+21777.8s 430 memory: trunk 675.2 MB resident, expert cache 5.21 GB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21777.8s 431 loaded in 0.62s
+21777.8s 432 
+21777.8s 433 [prefill 22 tok in 5.39s = 4.1 tok/s | decode 32 tok in 4.92s = 6.51 tok/s | peak RSS 6.00 GB]
+21777.8s 434 [experts stream(O_DIRECT): 13824 requests | hit 95.6% | prefetch-hit 0.0% | late 0.0% | miss 4.4% | read 1.07 GB (33.5 MB/token) | I/O stall 0.83s]
+21777.8s 435 [time: attention 1.18s, moe 3.30s, dense 0.08s, lm_head 0.35s]
+21777.8s 436 
+21777.8s 437 [  21776s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4q8t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 4G
+21815.7s 438 [  21814s]   rc=0 37.9s
+21815.7s 439 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21815.7s 440 weights: trunk q8_0, experts q4_0, lm_head q8_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (1493 slots)
+21815.7s 441 memory: trunk 1.24 GB resident, expert cache 2.64 GB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21815.7s 442 loaded in 4.98s
+21815.7s 443 
+21815.7s 444 [prefill 22 tok in 20.57s = 1.1 tok/s | decode 32 tok in 11.34s = 2.82 tok/s | peak RSS 4.00 GB]
+21815.7s 445 [experts stream(O_DIRECT): 13824 requests | hit 71.2% | prefetch-hit 18.0% | late 1.0% | miss 9.8% | read 9.79 GB (305.9 MB/token) | I/O stall 5.03s]
+21815.7s 446 [router lookahead recall 70.7% (9688/13696) | prefetches 4181, evicted unused 1092, throttled 8]
+21815.7s 447 [time: attention 2.32s, moe 8.08s, dense 0.15s, lm_head 0.52s]
+21815.7s 448 
+21815.7s 449 [  21814s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4q8t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode stream --mem 6G
+21828.0s 450 [  21826s]   rc=0 12.3s
+21828.0s 451 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21828.0s 452 weights: trunk q8_0, experts q4_0, lm_head q8_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (2624 slots)
+21828.0s 453 memory: trunk 1.24 GB resident, expert cache 4.64 GB, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21828.0s 454 loaded in 0.90s
+21828.0s 455 
+21828.0s 456 [prefill 22 tok in 4.57s = 4.8 tok/s | decode 32 tok in 5.76s = 5.56 tok/s | peak RSS 6.00 GB]
+21828.0s 457 [experts stream(O_DIRECT): 13824 requests | hit 91.3% | prefetch-hit 5.3% | late 0.0% | miss 3.4% | read 2.99 GB (93.5 MB/token) | I/O stall 0.34s]
+21828.0s 458 [router lookahead recall 70.7% (9688/13696) | prefetches 1219, evicted unused 115, throttled 8]
+21828.0s 459 [time: attention 2.00s, moe 2.92s, dense 0.13s, lm_head 0.51s]
+21828.0s 460 
+21828.0s 461 [  21826s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4q8t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode mmap
+21855.6s 462 [  21854s]   rc=0 27.6s
+21855.6s 463 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21855.6s 464 weights: trunk q8_0, experts q4_0, lm_head q8_0 | kernels: avx2+fma | threads: 4 | experts: mmap
+21855.6s 465 memory: trunk mmap resident, expert cache page cache, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21855.6s 466 loaded in 0.04s
+21855.6s 467 
+21855.6s 468 [prefill 22 tok in 17.90s = 1.2 tok/s | decode 32 tok in 8.60s = 3.72 tok/s | peak RSS 7.03 GB]
+21855.6s 469 [experts mmap: 13824 requests | hit 100.0% | prefetch-hit 0.0% | late 0.0% | miss 0.0% | read 0 KB (0 KB/token) | I/O stall 0.00s]
+21855.6s 470 [router lookahead recall 70.7% (9688/13696) | prefetches 0, evicted unused 0, throttled 8]
+21855.6s 471 [time: attention 2.02s, moe 5.14s, dense 0.12s, lm_head 0.53s]
+21855.6s 472 
+21855.6s 473 [  21854s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4q8t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode mmap
+21864.4s 474 [  21863s]   rc=0 8.8s
+21864.4s 475 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21864.4s 476 weights: trunk q8_0, experts q4_0, lm_head q8_0 | kernels: avx2+fma | threads: 4 | experts: mmap
+21864.4s 477 memory: trunk mmap resident, expert cache page cache, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21864.4s 478 loaded in 0.04s
+21864.4s 479 
+21864.4s 480 [prefill 22 tok in 2.23s = 9.9 tok/s | decode 32 tok in 5.39s = 5.93 tok/s | peak RSS 7.03 GB]
+21864.4s 481 [experts mmap: 13824 requests | hit 100.0% | prefetch-hit 0.0% | late 0.0% | miss 0.0% | read 0 KB (0 KB/token) | I/O stall 0.00s]
+21864.4s 482 [router lookahead recall 70.7% (9688/13696) | prefetches 0, evicted unused 0, throttled 8]
+21864.4s 483 [time: attention 1.70s, moe 2.54s, dense 0.12s, lm_head 0.52s]
+21864.4s 484 
+21864.4s 485 [  21863s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 --bench 32 -t 4 --ctx 1024 --stats --mode mmap -t 2
+21881.1s 486 [  21879s]   rc=0 16.7s
+21881.1s 487 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+21881.1s 488 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 2 | experts: mmap
+21881.1s 489 memory: trunk mmap resident, expert cache page cache, KV 29.4 MB (ctx 1024), scratch 19.6 MB
+21881.1s 490 loaded in 0.04s
+21881.1s 491 
+21881.1s 492 [prefill 22 tok in 8.56s = 2.6 tok/s | decode 32 tok in 6.92s = 4.62 tok/s | peak RSS 6.42 GB]
+21881.1s 493 [experts mmap: 13824 requests | hit 100.0% | prefetch-hit 0.0% | late 0.0% | miss 0.0% | read 0 KB (0 KB/token) | I/O stall 0.00s]
+21881.1s 494 [router lookahead recall 69.2% (9562/13824) | prefetches 0, evicted unused 0, throttled 0]
+21881.1s 495 [time: attention 1.50s, moe 4.19s, dense 0.10s, lm_head 0.45s]
+21881.1s 496 
+21881.1s 497 [  21879s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 -i -n 200 --temp 0.7 --top-p 0.95 --seed 1 -t 4 --mode stream --mem 4G --stats --trace-experts /root/w/trace.bin
+22025.9s 498 [  22024s]   rc=0 144.8s
+22025.9s 499 
+22025.9s 500 > <think>
+22025.9s 501 We need answer user asks explain mixture-of-experts language model briefly. Need concise. Need likely mention MoE layers with multiple expert networks plus router/ gating, only subset active per token, scaling capacity, compute similar dense but params large. For language model, in FFN layers etc. Briefly. Could mention variants, load balancing, capacity factor. Need not too long. Ensure accurate. We can answer. Need maybe "Mixture-of-Experts (MoE) language model: each expert is a small feedforward network; router/gate decides which experts to activate for each token/layer; only a few experts active per token; compute grows with number experts but FLOPs similar if sparse activation." Brief. Could include example. Final only.
+22025.9s 502 </think>
+22025.9s 503 
+22025.9s 504 A mixture-of-experts (MoE) language model augments a standard dense model by replacing some components—most commonly the feed-forward layers in each transformer block—with multiple “expert” networks.
+22025.9s 505 
+22025.9s 506 For each token/layer, a router/gate
+22025.9s 507 
+22025.9s 508 > <think>
+22025.9s 509 We need answer user. Need write short Python function checks if string palindrome. Need likely simple. We can provide code. Need maybe concise. We can mention ignoring case/spaces? User says string is palindrome. Short Python function. We can give function. Need maybe no extra. We can include example. Ensure correct. Could use s == s[::-1]. Maybe include optional normalize. We can write:
+22025.9s 510 
+22025.9s 511 def is_palindrome(s: str) -> bool:
+22025.9s 512 return s == s[::-1]
+22025.9s 513 
+22025.9s 514 Maybe if ignoring case/spaces:
+22025.9s 515 
+22025.9s 516 def is_palindrome(s: str) -> bool:
+22025.9s 517 cleaned = ''.join(c.lower() for c in s if c.isalnum())
+22025.9s 518 return cleaned == cleaned[::-1]
+22025.9s 519 
+22025.9s 520 User asked short Python function. We can provide both simple and normalized. Need answer. We'll provide short. Ensure Python 3. Could include example. That's it.
+22025.9s 521 </think>
+22025.9s 522 
+22025.9s 523 
+22025.9s 524 
+22025.9s 525 > <think>
+22025.9s 526 We need respond in Arabic. User asks explain briefly what cloud computing is. Need concise. We can answer in Arabic. Need maybe mention on-demand computing resources over internet, scalable, pay-as-you-go. We can mention services IaaS/PaaS/SaaS.  Need answer in Arabic. Ensure no analysis. Final only.
+22025.9s 527 </think>
+22025.9s 528 
+22025.9s 529 الحوسبة السحابية هي خدمة تتيح للمستخدمين استخدام وتشغيل موارد حسابية (مثل الخوادم، التخزين، قاعدة البيانات، والتطبيقات) عبر الإنترنت بدلاً من �
+22025.9s 530 
+22025.9s 531 >
+22025.9s 532 > MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+22025.9s 533 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (1765 slots)
+22025.9s 534 memory: trunk 675.2 MB resident, expert cache 3.12 GB, KV 117.4 MB (ctx 4096), scratch 19.7 MB
+22025.9s 535 loaded in 0.80s
+22025.9s 536 chat: /reset, /think on|off, /stats, /exit
+22025.9s 537 
+22025.9s 538 [prefill 95 tok in 14.71s = 6.5 tok/s | decode 600 tok in 125.72s = 4.77 tok/s | peak RSS 4.00 GB]
+22025.9s 539 [experts stream(O_DIRECT): 267529 requests | hit 73.5% | prefetch-hit 14.4% | late 0.0% | miss 12.1% | read 166.25 GB (268.5 MB/token) | I/O stall 23.22s]
+22025.9s 540 [router lookahead recall 67.3% (170306/253072) | prefetches 61534, evicted unused 22491, throttled 383]
+22025.9s 541 [time: attention 45.94s, moe 81.07s, dense 2.19s, lm_head 6.76s]
+22025.9s 542 
+22025.9s 543 [prefill 95 tok in 14.71s = 6.5 tok/s | decode 600 tok in 125.72s = 4.77 tok/s | peak RSS 4.00 GB]
+22025.9s 544 [experts stream(O_DIRECT): 267529 requests | hit 73.5% | prefetch-hit 14.4% | late 0.0% | miss 12.1% | read 166.25 GB (268.5 MB/token) | I/O stall 23.22s]
+22025.9s 545 [router lookahead recall 67.3% (170306/253072) | prefetches 61534, evicted unused 22491, throttled 383]
+22025.9s 546 [time: attention 45.94s, moe 81.07s, dense 2.19s, lm_head 6.76s]
+22025.9s 547 
+22025.9s 548 [  22024s] $ /root/w/kit/mc5/build/mc5 -m /root/w/q4t.mc5 -p 'Write a haiku about Riyadh, then explain it in one sentence.' -n 120 --no-think --temp 0 -t 4 --mode stream --mem 1.2G --stats
+22056.8s 549 [  22055s]   rc=0 30.9s
+22056.8s 550 Golden dunes beyond,
+22056.8s 551 city rises by the oasis,
+22056.8s 552 crescent moon over Riyadh
+22056.8s 553 
+22056.8s 554 This haiku captures Riyadh's dual identity as both a desert landscape and a modern metropolis, using the imagery of dunes and an oasis to evoke its setting while the crescent moon symbolizes the Saudi capital's role as the seat of the Islamic nation.
+22056.8s 555 MiniCPM5-MoE: 28 layers, hidden 2048, 32/2 heads x 128, 160 experts top-16 + 1 shared, vocab 130560
+22056.8s 556 weights: trunk q4_0, experts q4_0, lm_head q4_0 | kernels: avx2+fma | threads: 4 | experts: stream(O_DIRECT) (198 slots)
+22056.8s 557 memory: trunk 675.2 MB resident, expert cache 350.4 MB, KV 117.4 MB (ctx 4096), scratch 19.7 MB
+22056.8s 558 loaded in 0.66s
+22056.8s 559 
+22056.8s 560 [prefill 29 tok in 4.22s = 6.9 tok/s | decode 70 tok in 25.43s = 2.75 tok/s | peak RSS 1.23 GB]
+22056.8s 561 [experts stream(O_DIRECT): 33019 requests | hit 0.0% | prefetch-hit 60.0% | late 0.5% | miss 39.5% | read 76.79 GB (1.00 GB/token) | I/O stall 9.79s]
+22056.8s 562 [router lookahead recall 71.3% (21173/29712) | prefetches 30363, evicted unused 10216, throttled 33]
+22056.8s 563 [time: attention 6.46s, moe 21.31s, dense 0.37s, lm_head 0.92s]
+22056.8s 564 
+22056.8s 565 [  22055s] $ cd /root/w/kit/mc5 && timeout 2400 python tools/sim_cache.py /root/w/trace.bin --topk 16 --block-mb 1.77
+22144.2s 566 [  22143s]   rc=0 87.4s
+22144.2s 567 259200 requests, 16200 layer-steps, 4203 distinct experts
+22144.2s 568 slots     GB     LRU     LFU  Belady
+22144.2s 569 64   0.11    0.0%    9.7%   14.5%
+22144.2s 570 128   0.23    0.0%   18.4%   28.7%
+22144.2s 571 256   0.45    0.0%   31.0%   50.4%
+22144.2s 572 512   0.91   47.5%   47.6%   68.8%
+22144.2s 573 1024   1.81   67.1%   67.8%   84.0%
+22144.2s 574 2048   3.62   88.2%   88.7%   94.7%
+22144.2s 575 4203   7.44   98.4%   98.4%   98.4%
+22144.2s 576 
+22144.2s 577 [  22143s] === stage llama_build
+22144.3s 578 [  22143s] [llama_build]                total        used        free      shared  buff/cache   available | Mem:           32098         986       10135           1       21433       31112 | overlay         8.0T  5.6T  2.5T  70% / |
+22144.3s 579 [  22143s] $ rm -rf /root/w/llama.cpp && git clone -q https://github.com/ggml-org/llama.cpp /root/w/llama.cpp && cd /root/w/llama.cpp && git checkout -q 59b716523f1ba73be12a9f0f51eb4c072b7fa523 && git log -1 --format='%H %cd' && echo build_number $(git rev-list --count HEAD)
+22188.7s 580 [  22187s]   rc=0 44.4s
+22188.7s 581 59b716523f1ba73be12a9f0f51eb4c072b7fa523 Thu Dec 3 13:43:35 2026 -0800
+22188.7s 582 build_number 12973
+22188.7s 583 
+22188.7s 584 [  22187s] $ cd /root/w/llama.cpp && cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DGGML_NATIVE=ON -DLLAMA_BUILD_TESTS=OFF > /dev/null && cmake --build build -j4 --target llama llama-bench 2>&1 | tail -3
+22546.3s 585 [  22545s]   rc=0 357.6s
+22546.3s 586 [100%] Building CXX object tools/llama-bench/CMakeFiles/llama-bench.dir/main.cpp.o
+22546.3s 587 [100%] Linking CXX executable ../../bin/llama-bench
+22546.3s 588 [100%] Built target llama-bench
+22546.3s 589 CMAKE_BUILD_TYPE=Release
+22546.3s 590 
+22546.3s 591 [  22545s] $ cd /root/w/llama.cpp && g++ -O2 -std=c++17 /root/w/kit/llama_dump.cpp -Iinclude -Iggml/include -Lbuild/bin -lllama -lggml -lggml-base -Wl,-rpath,/root/w/llama.cpp/build/bin -o build/bin/llama_dump
+22547.1s 592 [  22545s]   rc=0 0.8s
+22547.1s 593 
+22547.1s 594 [  22545s] === stage llama_quants
+22547.1s 595 [  22545s] [llama_quants]                total        used        free      shared  buff/cache   available | Mem:           32098        1149        8168           1       23238       30949 | overlay         8.0T  5.6T  2.5T  70% / |
+22547.3s 596 [  22546s] GGUF repo sha: 9f0e57b2c67d789c4d746ea10090653fa37886c9
+22547.3s 597 [  22546s] $ hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf --revision 9f0e57b2c67d789c4d746ea10090653fa37886c9 --local-dir /root/w/gguf 2>&1 | tail -2
+22700.2s 598 [  22698s]   rc=0 152.9s
+22700.2s 599 [32m✓ Downloaded[0m
+22700.2s 600 path: /root/w/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf
+22700.2s 601 
+22700.2s 602 [  22699s] $ ls -la /root/w/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf
+22700.2s 603 [  22699s]   rc=0 0.0s
+22700.2s 604 -rw-r--r-- 1 root root 9115883936 Dec  4 05:41 /root/w/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf
+22700.2s 605 
+22755.8s 606 [  22754s]   llama Q4_K_M s00: top1=0.9273 kl_mean=7.79e-02 (54.9s)
+22774.0s 607 [  22772s]   llama Q4_K_M s01: top1=0.9692 kl_mean=3.07e-02 (17.3s)
+22792.2s 608 [  22790s]   llama Q4_K_M s02: top1=0.9710 kl_mean=6.71e-02 (17.3s)
+22817.7s 609 [  22816s]   llama Q4_K_M s03: top1=0.8370 kl_mean=6.66e-02 (23.7s)
+22834.3s 610 [  22833s]   llama Q4_K_M s04: top1=0.9091 kl_mean=7.75e-02 (16.0s)
+22851.7s 611 [  22850s]   llama Q4_K_M s05: top1=1.0000 kl_mean=2.35e-02 (16.7s)
+22868.9s 612 [  22867s]   llama Q4_K_M s06: top1=0.9107 kl_mean=6.21e-02 (16.5s)
+22886.7s 613 [  22885s]   llama Q4_K_M s07: top1=0.9344 kl_mean=4.73e-02 (17.0s)
+22904.5s 614 [  22903s]   llama Q4_K_M s08: top1=0.9848 kl_mean=2.80e-02 (17.1s)
+22919.2s 615 [  22917s]   llama Q4_K_M s09: top1=1.0000 kl_mean=2.74e-02 (14.4s)
+22934.0s 616 [  22932s]   llama Q4_K_M s10: top1=1.0000 kl_mean=2.19e-02 (14.5s)
+22951.9s 617 [  22950s]   llama Q4_K_M s11: top1=0.8657 kl_mean=1.58e-01 (17.1s)
+22966.5s 618 [  22965s]   llama Q4_K_M s12: top1=0.9600 kl_mean=2.79e-02 (14.3s)
+22980.7s 619 [  22979s]   llama Q4_K_M s13: top1=0.9091 kl_mean=4.62e-02 (14.0s)
+22995.7s 620 [  22994s]   llama Q4_K_M s14: top1=1.0000 kl_mean=1.82e-02 (14.7s)
+23010.6s 621 [  23009s]   llama Q4_K_M s15: top1=0.8846 kl_mean=5.47e-02 (14.6s)
+23025.4s 622 [  23024s]   llama Q4_K_M s16: top1=0.9200 kl_mean=2.44e-02 (14.6s)
+23040.2s 623 [  23039s]   llama Q4_K_M s17: top1=0.9259 kl_mean=2.44e-02 (14.5s)
+23054.5s 624 [  23053s]   llama Q4_K_M s18: top1=0.9000 kl_mean=4.06e-02 (14.1s)
+23070.8s 625 [  23069s]   llama Q4_K_M s19: top1=0.9149 kl_mean=1.14e-01 (15.7s)
+23085.4s 626 [  23084s]   llama Q4_K_M s20: top1=1.0000 kl_mean=1.33e-02 (14.3s)
+23100.3s 627 [  23099s]   llama Q4_K_M s21: top1=0.8750 kl_mean=1.67e-02 (14.6s)
+23114.8s 628 [  23113s]   llama Q4_K_M s22: top1=0.9259 kl_mean=3.03e-02 (14.2s)
+23129.0s 629 [  23127s]   llama Q4_K_M s23: top1=0.8947 kl_mean=1.97e-02 (14.1s)
+23266.7s 630 [  23265s]   llama Q4_K_M long: top1=0.9207 kl_mean=3.87e-02 (118.0s)
+23266.8s 631 [  23265s] SUMMARY llama Q4_K_M: top1=92.3107% kl_mean=4.560e-02 kl_max=3.704e+00 pos=2536
+23266.8s 632 [  23265s] $ /root/w/llama.cpp/build/bin/llama-bench -m /root/w/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf -t 4 -p 64 -n 32 -r 2 -o json
+23314.0s 633 [  23312s]   rc=0 47.2s
+23314.0s 634 [
+23314.0s 635 {
+23314.0s 636 "build_commit": "59b716523",
+23314.0s 637 "build_number": 12973,
+23314.0s 638 "cpu_info": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+23314.0s 639 "gpu_info": "",
+23314.0s 640 "backends": "CPU",
+23314.0s 641 "model_filename": "/root/w/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+23314.0s 642 "model_type": "minicpm5_moe ?B Q4_K - Medium",
+23314.0s 643 "model_size": 9110733696,
+23314.0s 644 "model_n_params": 15002556640,
+23314.0s 645 "n_batch": 2048,
+23314.0s 646 "n_ubatch": 512,
+23314.0s 647 "n_threads": 4,
+23314.0s 648 "cpu_mask": "0x0",
+23314.0s 649 "cpu_strict": false,
+23314.0s 650 "poll": 50,
+23314.0s 651 "type_k": "f16",
+23314.0s 652 "type_v": "f16",
+23314.0s 653 "n_gpu_layers": -1,
+23314.0s 654 "n_cpu_moe": 0,
+23314.0s 655 "split_mode": "layer",
+23314.0s 656 "main_gpu": 0,
+23314.0s 657 "no_kv_offload": false,
+23314.0s 658 "flash_attn": -1,
+23314.0s 659 "devices": "auto",
+23314.0s 660 "tensor_split": "0.00",
+23314.0s 661 "tensor_buft_overrides": "none",
+23314.0s 662 "load_mode": "auto",
+23314.0s 663 "lazy_mode": "auto",
+23314.0s 664 "embeddings": false,
+23314.0s 665 "no_op_offload": 0,
+23314.0s 666 "no_host": false,
+23314.0s 667 "repack": true,
+23314.0s 668 "fit_target": 0,
+23314.0s 669 "fit_min_ctx": 0,
+23314.0s 670 "n_prompt": 64,
+23314.0s 671 "n_gen": 0,
+23314.0s 672 "n_depth": 0,
+23314.0s 673 "test_time": "2026-12-04T05:50:56Z",
+23314.0s 674 "avg_ns": 3682856969,
+23314.0s 675 "stddev_ns": 25669618,
+23314.0s 676 "avg_ts": 17.378235,
+23314.0s 677 "stddev_ts": 0.121127,
+23314.0s 678 "samples_ns": [ 3664705808, 3701008130 ],
+23314.0s 679 "samples_ts": [ 17.4639, 17.2926 ]
+23314.0s 680 },
+23314.0s 681 {
+23314.0s 682 "build_commit": "59b716523",
+23314.0s 683 "build_number": 12973,
+23314.0s 684 "cpu_info": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+23314.0s 685 "gpu_info": "",
+23314.0s 686 "backends": "CPU",
+23314.0s 687 "model_filename": "/root/w/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+23314.0s 688 "model_type": "minicpm5_moe ?B Q4_K - Medium",
+23314.0s 689 "model_size": 9110733696,
+23314.0s 690 "model_n_params": 15002556640,
+23314.0s 691 "n_batch": 2048,
+23314.0s 692 "n_ubatch": 512,
+23314.0s 693 "n_threads": 4,
+23314.0s 694 "cpu_mask": "0x0",
+23314.0s 695 "cpu_strict": false,
+23314.0s 696 "poll": 50,
+23314.0s 697 "type_k": "f16",
+23314.0s 698 "type_v": "f16",
+23314.0s 699 "n_gpu_layers": -1,
+23314.0s 700 "n_cpu_moe": 0,
+23314.0s 701 "split_mode": "layer",
+23314.0s 702 "main_gpu": 0,
+23314.0s 703 "no_kv_offload": false,
+23314.0s 704 "flash_attn": -1,
+23314.0s 705 "devices": "auto",
+23314.0s 706 "tensor_split": "0.00",
+23314.0s 707 "tensor_buft_overrides": "none",
+23314.0s 708 "load_mode": "auto",
+23314.0s 709 "lazy_mode": "auto",
+23314.0s 710 "embeddings": false,
+23314.0s 711 "no_op_offload": 0,
+23314.0s 712 "no_host": false,
+23314.0s 713 "repack": true,
+23314.0s 714 "fit_target": 0,
+23314.0s 715 "fit_min_ctx": 0,
+23314.0s 716 "n_prompt": 0,
+23314.0s 717 "n_gen": 32,
+23314.0s 718 "n_depth": 0,
+23314.0s 719 "test_time": "2026-12-04T05:51:08Z",
+23314.0s 720 "avg_ns": 10908554216,
+23314.0s 721 "stddev_ns": 1401014366,
+23314.0s 722 "avg_ts": 2.957873,
+23314.0s 723 "stddev_ts": 0.379887,
+23314.0s 724 "samples_ns": [ 11899220970, 9917887463 ],
+23314.0s 725 "samples_ts": [ 2.68925, 3.22649 ]
+23314.0s 726 }
+23314.0s 727 ]
+23314.0s 728 
+23314.3s 729 [  23313s] $ hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q8_0.gguf --revision 9f0e57b2c67d789c4d746ea10090653fa37886c9 --local-dir /root/w/gguf 2>&1 | tail -2
+23431.8s 730 [  23430s]   rc=0 117.5s
+23431.8s 731 [32m✓ Downloaded[0m
+23431.8s 732 path: /root/w/gguf/MiniCPM5-15B-A2.5B-Q8_0.gguf
+23431.8s 733 
+23431.8s 734 [  23430s] $ ls -la /root/w/gguf/MiniCPM5-15B-A2.5B-Q8_0.gguf
+23436.1s 735 [  23434s]   rc=0 4.3s
+23436.1s 736 -rw-r--r-- 1 root root 15971711008 Dec  4 05:53 /root/w/gguf/MiniCPM5-15B-A2.5B-Q8_0.gguf
+23436.1s 737 
+23497.7s 738 [  23496s]   llama Q8_0 s00: top1=0.9818 kl_mean=3.39e-02 (60.6s)
+23505.4s 739 [  23504s]   llama Q8_0 s01: top1=0.9846 kl_mean=5.48e-03 (6.4s)
+23513.3s 740 [  23512s]   llama Q8_0 s02: top1=0.9855 kl_mean=3.27e-03 (6.7s)
+23527.6s 741 [  23526s]   llama Q8_0 s03: top1=0.9852 kl_mean=8.06e-03 (11.8s)
+23533.0s 742 [  23531s]   llama Q8_0 s04: top1=0.9545 kl_mean=4.97e-02 (4.8s)
+23539.8s 743 [  23538s]   llama Q8_0 s05: top1=0.9825 kl_mean=5.22e-03 (5.7s)
+23546.4s 744 [  23545s]   llama Q8_0 s06: top1=0.9643 kl_mean=1.27e-02 (5.7s)
+23553.5s 745 [  23552s]   llama Q8_0 s07: top1=1.0000 kl_mean=7.05e-03 (6.1s)
+23561.1s 746 [  23559s]   llama Q8_0 s08: top1=0.9848 kl_mean=5.41e-03 (6.4s)
+23564.5s 747 [  23563s]   llama Q8_0 s09: top1=1.0000 kl_mean=2.63e-03 (3.2s)
+23568.0s 748 [  23566s]   llama Q8_0 s10: top1=1.0000 kl_mean=3.77e-03 (3.1s)
+23575.8s 749 [  23574s]   llama Q8_0 s11: top1=0.9552 kl_mean=1.37e-02 (6.6s)
+23579.3s 750 [  23578s]   llama Q8_0 s12: top1=1.0000 kl_mean=3.17e-03 (3.2s)
+23582.7s 751 [  23581s]   llama Q8_0 s13: top1=0.9545 kl_mean=6.56e-03 (3.0s)
+23586.4s 752 [  23585s]   llama Q8_0 s14: top1=0.9630 kl_mean=2.51e-02 (3.4s)
+23590.0s 753 [  23588s]   llama Q8_0 s15: top1=0.9615 kl_mean=6.66e-03 (3.3s)
+23593.7s 754 [  23592s]   llama Q8_0 s16: top1=0.9200 kl_mean=3.78e-03 (3.3s)
+23597.5s 755 [  23596s]   llama Q8_0 s17: top1=1.0000 kl_mean=6.01e-03 (3.3s)
+23600.5s 756 [  23599s]   llama Q8_0 s18: top1=1.0000 kl_mean=5.18e-03 (2.8s)
+23606.3s 757 [  23605s]   llama Q8_0 s19: top1=0.9787 kl_mean=4.38e-02 (5.0s)
+23609.7s 758 [  23608s]   llama Q8_0 s20: top1=1.0000 kl_mean=2.58e-03 (3.1s)
+23613.3s 759 [  23612s]   llama Q8_0 s21: top1=1.0000 kl_mean=6.34e-03 (3.2s)
+23617.0s 760 [  23615s]   llama Q8_0 s22: top1=0.9630 kl_mean=9.01e-03 (3.4s)
+23620.0s 761 [  23618s]   llama Q8_0 s23: top1=1.0000 kl_mean=2.71e-03 (2.7s)
+23774.2s 762 [  23773s]   llama Q8_0 long: top1=0.9760 kl_mean=4.15e-03 (127.8s)
+23774.2s 763 [  23773s] SUMMARY llama Q8_0: top1=97.7524% kl_mean=7.422e-03 kl_max=1.200e+00 pos=2536
+23774.3s 764 [  23773s] $ /root/w/llama.cpp/build/bin/llama-bench -m /root/w/gguf/MiniCPM5-15B-A2.5B-Q8_0.gguf -t 4 -p 64 -n 32 -r 2 -o json
+23799.5s 765 [  23798s]   rc=0 25.2s
+23799.5s 766 [
+23799.5s 767 {
+23799.5s 768 "build_commit": "59b716523",
+23799.5s 769 "build_number": 12973,
+23799.5s 770 "cpu_info": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+23799.5s 771 "gpu_info": "",
+23799.5s 772 "backends": "CPU",
+23799.5s 773 "model_filename": "/root/w/gguf/MiniCPM5-15B-A2.5B-Q8_0.gguf",
+23799.5s 774 "model_type": "minicpm5_moe ?B Q8_0",
+23799.5s 775 "model_size": 15966561152,
+23799.5s 776 "model_n_params": 15002556640,
+23799.5s 777 "n_batch": 2048,
+23799.5s 778 "n_ubatch": 512,
+23799.5s 779 "n_threads": 4,
+23799.5s 780 "cpu_mask": "0x0",
+23799.5s 781 "cpu_strict": false,
+23799.5s 782 "poll": 50,
+23799.5s 783 "type_k": "f16",
+23799.5s 784 "type_v": "f16",
+23799.5s 785 "n_gpu_layers": -1,
+23799.5s 786 "n_cpu_moe": 0,
+23799.5s 787 "split_mode": "layer",
+23799.5s 788 "main_gpu": 0,
+23799.5s 789 "no_kv_offload": false,
+23799.5s 790 "flash_attn": -1,
+23799.5s 791 "devices": "auto",
+23799.5s 792 "tensor_split": "0.00",
+23799.5s 793 "tensor_buft_overrides": "none",
+23799.5s 794 "load_mode": "auto",
+23799.5s 795 "lazy_mode": "auto",
+23799.5s 796 "embeddings": false,
+23799.5s 797 "no_op_offload": 0,
+23799.5s 798 "no_host": false,
+23799.5s 799 "repack": true,
+23799.5s 800 "fit_target": 0,
+23799.5s 801 "fit_min_ctx": 0,
+23799.5s 802 "n_prompt": 64,
+23799.5s 803 "n_gen": 0,
+23799.5s 804 "n_depth": 0,
+23799.5s 805 "test_time": "2026-12-04T05:59:12Z",
+23799.5s 806 "avg_ns": 4653019241,
+23799.5s 807 "stddev_ns": 128392813,
+23799.5s 808 "avg_ts": 13.759748,
+23799.5s 809 "stddev_ts": 0.379679,
+23799.5s 810 "samples_ns": [ 4743806670, 4562231812 ],
+23799.5s 811 "samples_ts": [ 13.4913, 14.0282 ]
+23799.5s 812 },
+23799.5s 813 {
+23799.5s 814 "build_commit": "59b716523",
+23799.5s 815 "build_number": 12973,
+23799.5s 816 "cpu_info": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+23799.5s 817 "gpu_info": "",
+23799.5s 818 "backends": "CPU",
+23799.5s 819 "model_filename": "/root/w/gguf/MiniCPM5-15B-A2.5B-Q8_0.gguf",
+23799.5s 820 "model_type": "minicpm5_moe ?B Q8_0",
+23799.5s 821 "model_size": 15966561152,
+23799.5s 822 "model_n_params": 15002556640,
+23799.5s 823 "n_batch": 2048,
+23799.5s 824 "n_ubatch": 512,
+23799.5s 825 "n_threads": 4,
+23799.5s 826 "cpu_mask": "0x0",
+23799.5s 827 "cpu_strict": false,
+23799.5s 828 "poll": 50,
+23799.5s 829 "type_k": "f16",
+23799.5s 830 "type_v": "f16",
+23799.5s 831 "n_gpu_layers": -1,
+23799.5s 832 "n_cpu_moe": 0,
+23799.5s 833 "split_mode": "layer",
+23799.5s 834 "main_gpu": 0,
+23799.5s 835 "no_kv_offload": false,
+23799.5s 836 "flash_attn": -1,
+23799.5s 837 "devices": "auto",
+23799.5s 838 "tensor_split": "0.00",
+23799.5s 839 "tensor_buft_overrides": "none",
+23799.5s 840 "load_mode": "auto",
+23799.5s 841 "lazy_mode": "auto",
+23799.5s 842 "embeddings": false,
+23799.5s 843 "no_op_offload": 0,
+23799.5s 844 "no_host": false,
+23799.5s 845 "repack": true,
+23799.5s 846 "fit_target": 0,
+23799.5s 847 "fit_min_ctx": 0,
+23799.5s 848 "n_prompt": 0,
+23799.5s 849 "n_gen": 32,
+23799.5s 850 "n_depth": 0,
+23799.5s 851 "test_time": "2026-12-04T05:59:26Z",
+23799.5s 852 "avg_ns": 4646993338,
+23799.5s 853 "stddev_ns": 50870275,
+23799.5s 854 "avg_ts": 6.886586,
+23799.5s 855 "stddev_ts": 0.075387,
+23799.5s 856 "samples_ns": [ 4682964055, 4611022621 ],
+23799.5s 857 "samples_ts": [ 6.83328, 6.93989 ]
+23799.5s 858 }
+23799.5s 859 ]
+23799.5s 860 
+23799.9s 861 [  23798s] $ hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-BF16.gguf --revision 9f0e57b2c67d789c4d746ea10090653fa37886c9 --local-dir /root/w/gguf 2>&1 | tail -2
+24025.8s 862 [  24024s]   rc=0 225.9s
+24025.8s 863 [32m✓ Downloaded[0m
+24025.8s 864 path: /root/w/gguf/MiniCPM5-15B-A2.5B-BF16.gguf
+24025.8s 865 
+24025.8s 866 [  24024s] $ ls -la /root/w/gguf/MiniCPM5-15B-A2.5B-BF16.gguf
+24025.8s 867 [  24024s]   rc=0 0.0s
+24025.8s 868 -rw-r--r-- 1 root root 30028199968 Dec  4 06:03 /root/w/gguf/MiniCPM5-15B-A2.5B-BF16.gguf
+24025.8s 869 
+24189.1s 870 [  24187s]   llama BF16 s00: top1=0.9818 kl_mean=1.60e-03 (162.2s)
+24310.5s 871 [  24309s]   llama BF16 s01: top1=1.0000 kl_mean=8.86e-04 (120.2s)
+24356.6s 872 [  24355s]   llama BF16 s02: top1=0.9710 kl_mean=2.20e-03 (45.1s)
+24499.6s 873 [  24498s]   llama BF16 s03: top1=0.9926 kl_mean=2.46e-03 (140.6s)
+24635.6s 874 [  24634s]   llama BF16 s04: top1=1.0000 kl_mean=2.12e-03 (135.4s)
+24785.7s 875 [  24784s]   llama BF16 s05: top1=1.0000 kl_mean=4.16e-03 (149.0s)
+24942.6s 876 [  24941s]   llama BF16 s06: top1=1.0000 kl_mean=1.43e-03 (156.0s)
+25110.7s 877 [  25109s]   llama BF16 s07: top1=0.9672 kl_mean=9.04e-03 (167.1s)
+25296.2s 878 [  25294s]   llama BF16 s08: top1=0.9848 kl_mean=2.97e-03 (184.4s)
+25482.8s 879 [  25481s]   llama BF16 s09: top1=1.0000 kl_mean=6.57e-04 (186.3s)
+25668.7s 880 [  25667s]   llama BF16 s10: top1=1.0000 kl_mean=4.97e-04 (185.4s)
+25897.3s 881 [  25896s]   llama BF16 s11: top1=0.9701 kl_mean=5.70e-03 (227.1s)
+26060.9s 882 [  26059s]   llama BF16 s12: top1=1.0000 kl_mean=1.57e-03 (163.2s)
+26234.2s 883 [  26233s]   llama BF16 s13: top1=0.9545 kl_mean=1.19e-03 (172.9s)
+26440.9s 884 [  26439s]   llama BF16 s14: top1=1.0000 kl_mean=1.16e-03 (206.2s)
+26651.3s 885 [  26650s]   llama BF16 s15: top1=0.9615 kl_mean=2.89e-03 (209.9s)
+26862.0s 886 [  26860s]   llama BF16 s16: top1=1.0000 kl_mean=1.50e-03 (210.3s)
+27097.7s 887 [  27096s]   llama BF16 s17: top1=1.0000 kl_mean=4.77e-04 (235.3s)
+27312.3s 888 [  27311s]   llama BF16 s18: top1=1.0000 kl_mean=1.13e-03 (214.2s)
+27535.1s 889 [  27533s]   llama BF16 s19: top1=0.9787 kl_mean=4.93e-02 (222.0s)
+27794.2s 890 [  27793s]   llama BF16 s20: top1=1.0000 kl_mean=1.42e-03 (258.7s)
+27996.6s 891 [  27995s]   llama BF16 s21: top1=1.0000 kl_mean=7.65e-04 (201.9s)
+28207.1s 892 [  28205s]   llama BF16 s22: top1=1.0000 kl_mean=6.66e-04 (210.0s)
+28413.2s 893 [  28411s]   llama BF16 s23: top1=1.0000 kl_mean=8.21e-04 (205.7s)
+28984.1s 894 [  28982s]   llama BF16 long: top1=0.9907 kl_mean=1.14e-03 (546.9s)
+28984.1s 895 [  28982s] SUMMARY llama BF16: top1=98.9748% kl_mean=2.585e-03 kl_max=2.080e+00 pos=2536
+28986.0s 896 [  28984s] $ free -m; df -h /root/w; du -sh /kaggle/working/results
+28986.2s 897 [  28985s]   rc=0 0.2s
+28986.2s 898 total        used        free      shared  buff/cache   available
+28986.2s 899 Mem:           32098        1088       23757           1        7710       31010
+28986.2s 900 Swap:              0           0           0
+28986.2s 901 Filesystem      Size  Used Avail Use% Mounted on
+28986.2s 902 overlay         8.0T  5.6T  2.5T  70% /
+28986.2s 903 732K	/kaggle/working/results
+28986.2s 904 
+28986.2s 905 [  28985s] ALL DONE {'setup': 'ok 49s', 'download_hf': 'ok 156s', 'prompts_ref': 'ok 500s', 'mc5_bf16': 'ok 16631s', 'mc5_q8': 'ok 1203s', 'mc5_q4': 'ok 3096s', 'drop_hf': 'ok 1s', 'mc5_speed_routing': 'ok 506s', 'llama_build': 'ok 403s', 'llama_quants': 'ok 6439s'}
+28992.0s 906 /usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\|'
+28992.0s 907 cells[i][c] = re.sub('\\\\\|', '|', cell)
+28993.8s 908 /usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\_'
+28993.8s 909 text = re.sub(r'_', '\_', text) # Escape underscores in display text
+28996.8s 910 [NbConvertApp] Converting notebook __script__.ipynb to html
+28998.5s 911 [NbConvertApp] Writing 380207 bytes to __results__.html

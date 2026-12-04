@@ -1,0 +1,11 @@
+build/
+build-*/
+out/
+.vs/
+*.mc5
+*.gguf
+*.safetensors
+*.trace
+trace.bin
+__pycache__/
+*.pyc

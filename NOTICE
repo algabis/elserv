@@ -1,0 +1,11 @@
+elserv
+Copyright 2026 Saleh Qabis and the elserv contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Design ideas (single-read expert blocks, honest memory budgets, byte-identical output at
+every budget) follow kimi-k3-in-c by Fareed Khan (https://github.com/FareedKhan-dev/kimi-k3-in-c).
+No code from that project is included.
+
+Model weights are not part of this repository. Each model keeps its own license; see
+docs/models/<model>.md for the model it targets.
