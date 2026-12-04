@@ -1,12 +1,5 @@
 // model.cpp - loading and the forward pass.
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
 #include "model.h"
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -23,15 +16,6 @@ static void rmsnorm(const float* x, const float* w, float* y, int n, float eps) 
     for (int i = 0; i < n; i++) y[i] = w[i] * (x[i] * r);
 }
 
-static void pread_all(int fd, void* dst, size_t len, uint64_t off) {
-    size_t done = 0;
-    while (done < len) {
-        ssize_t r = pread(fd, (uint8_t*)dst + done, len - done, off + done);
-        if (r <= 0) die("read failed at offset %llu", (unsigned long long)(off + done));
-        done += (size_t)r;
-    }
-}
-
 // ------------------------------------------------------------------ loading
 
 Model::Model(const std::string& path, const Options& opt) : opt_(opt), path_(path) {
@@ -43,9 +27,7 @@ Model::Model(const std::string& path, const Options& opt) : opt_(opt), path_(pat
 Model::~Model() {
     store_.reset();
     if (trace_) fclose(trace_);
-    for (void* p : owned_) free(p);
-    if (map_) munmap(map_, map_size_);
-    if (fd_ >= 0) close(fd_);
+    for (void* p : owned_) aligned_free(p);
 }
 
 Tensor Model::bind(const Json& dir, const std::string& name, int rows, int cols, bool resident) {
@@ -62,9 +44,9 @@ Tensor Model::bind(const Json& dir, const std::string& name, int rows, int cols,
     if (nb != t.rb * rows) die("tensor '%s' has inconsistent size", name.c_str());
     if (mmap_mode_) t.data = map_ + off;
     else if (resident) {
-        void* p = aligned_alloc(64, (nb + 63) / 64 * 64);
+        void* p = aligned_malloc(64, (nb + 63) / 64 * 64);
         if (!p) die("out of memory loading %s", name.c_str());
-        pread_all(fd_, p, nb, off);
+        file_.read_at(p, nb, off);
         owned_.push_back(p);
         t.data = (const uint8_t*)p;
         resident_trunk_ += nb;
@@ -79,17 +61,14 @@ const float* Model::bind_f32(const Json& dir, const std::string& name, int n) {
 }
 
 void Model::load(const std::string& path) {
-    fd_ = open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) die("cannot open model file %s", path.c_str());
-    struct stat st;
-    fstat(fd_, &st);
+    if (!file_.open(path)) die("cannot open model file %s", path.c_str());
     char head[16];
-    pread_all(fd_, head, 16, 0);
+    file_.read_at(head, 16, 0);
     if (memcmp(head, "MC5PACK1", 8)) die("%s is not an .mc5 file (convert it with tools/minicpm5/convert.py)", path.c_str());
     uint64_t hlen;
     memcpy(&hlen, head + 8, 8);
     std::string hj(hlen, 0);
-    pread_all(fd_, &hj[0], hlen, 16);
+    file_.read_at(&hj[0], hlen, 16);
     Json H = Json::parse(hj.data(), hj.size());
     const Json& c = H["config"];
     if (c["arch"].str() != "minicpm5_moe") die("unsupported arch %s", c["arch"].str().c_str());
@@ -126,15 +105,12 @@ void Model::load(const std::string& path) {
     kv_bytes_ = kv;
 
     // Decide the mode. auto: map the file if it fits in the budget (or no budget given).
-    const double file_bytes = (double)st.st_size;
+    const double file_bytes = (double)file_.size();
     std::string mode = opt_.mode;
     if (mode == "auto") mode = (opt_.mem_budget <= 0 || file_bytes + kv < opt_.mem_budget * 0.9) ? "mmap" : "stream";
     mmap_mode_ = mode == "mmap";
     if (mmap_mode_) {
-        map_size_ = st.st_size;
-        map_ = (uint8_t*)mmap(nullptr, map_size_, PROT_READ, MAP_SHARED, fd_, 0);
-        if (map_ == MAP_FAILED) die("mmap failed");
-        madvise(map_, map_size_, MADV_RANDOM);
+        map_ = mapping_.map(path);
     }
 
     const Json& dir = H["tensors"];
@@ -222,7 +198,7 @@ std::string Model::blob(const std::string& name) const {
     for (auto& b : blobs_)
         if (b.first == name) {
             std::string s(b.second.second, 0);
-            pread_all(fd_, &s[0], s.size(), b.second.first);
+            file_.read_at(&s[0], s.size(), b.second.first);
             return s;
         }
     return "";
@@ -255,7 +231,7 @@ void Model::embed(int tok, float* out) {
         dequant_row(embed_.t, embed_.row(tok), out, cfg_.hidden);
     } else {
         std::vector<uint8_t> buf(embed_.rb);
-        pread_all(fd_, buf.data(), embed_.rb, (uint64_t)(uintptr_t)embed_.data + (uint64_t)tok * embed_.rb);
+        file_.read_at(buf.data(), embed_.rb, (uint64_t)(uintptr_t)embed_.data + (uint64_t)tok * embed_.rb);
         dequant_row(embed_.t, buf.data(), out, cfg_.hidden);
     }
 }

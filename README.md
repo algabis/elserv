@@ -20,7 +20,7 @@ precisely for the machine it lands on, and run with no flags.
 
 | model | adapter | status |
 |---|---|---|
-| [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | `minicpm5` | validated on real weights, CPU ([results](docs/models/minicpm5.md)) |
+| [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | `minicpm5` | validated on real weights, CPU; Linux and Windows ([results](docs/models/minicpm5.md)) |
 
 Highlights on a 4-vCPU Kaggle CPU with the real weights: bf16 matches the Transformers reference
 on 99.84% of top-1 tokens; 4-bit experts with an 8-bit trunk (9.18 GB) score 93.1% against
@@ -41,10 +41,20 @@ $ ./build/elserv -m minicpm5-q4.mc5 --mem 2G -i      # chat, experts streamed un
 `make test` runs the adapter's end-to-end suite (needs Python with torch, transformers ≥ 5.25,
 safetensors, numpy).
 
+## Quick start (Windows)
+
+Needs Visual Studio 2022 or newer with the C++ tools (no CMake required).
+
+```console
+> build.bat vnni                      :: or plain `build.bat` on CPUs without AVX-VNNI
+> build\elserv.exe -m minicpm5-q4.mc5 -p "Explain gated attention in two sentences."
+```
+
+The test suite runs under Git Bash: `PYTHON=path/to/python bash tests/minicpm5/run_tests.sh build/elserv.exe`.
+
 ## Roadmap
 
-1. **Windows and macOS builds** (native file I/O instead of Linux `O_DIRECT`), and CPU kernels
-   chosen at startup (AVX2, AVX-VNNI, AVX-512, NEON) instead of at compile time.
+1. **Runtime CPU dispatch:** kernels chosen at startup (AVX2, AVX-VNNI, AVX-512, NEON) instead of at compile time.
 2. **Onboarding with zero configuration.** `elserv probe` detects the machine (instruction sets,
    performance vs efficiency cores, RAM, GPUs and free VRAM, PCIe link, disk) and times the
    engine's own kernels on the model's real shapes. `elserv plan` feeds that into a cost model

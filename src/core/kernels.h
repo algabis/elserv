@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include "common.h"
 
 namespace elserv {
 
@@ -57,7 +58,7 @@ const char* kernel_isa();
 // +59% (q4_0) / +77% (q8_0) streaming throughput on a Xeon at distance 2.
 inline void prefetch_row(const void* p, size_t bytes) {
     const char* c = (const char*)p;
-    for (size_t o = 0; o < bytes; o += 64) __builtin_prefetch(c + o, 0, 3);
+    for (size_t o = 0; o < bytes; o += 64) ELSERV_PREFETCH(c + o);
 }
 constexpr int kPrefetchRows = 2;  // e.g. "avx2+vnni+f16c"
 

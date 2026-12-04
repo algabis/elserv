@@ -9,3 +9,4 @@ out/
 trace.bin
 __pycache__/
 *.pyc
+.venv/

@@ -7,7 +7,7 @@ CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread
 ARCH     ?= -march=native
 MODEL    ?= minicpm5
 INC      := -Isrc/core -Isrc/models/$(MODEL)
-CORE_SRC := src/core/kernels.cpp src/core/experts.cpp src/core/tokenizer.cpp
+CORE_SRC := src/core/kernels.cpp src/core/experts.cpp src/core/tokenizer.cpp src/core/platform.cpp
 SRC      := $(CORE_SRC) $(wildcard src/models/$(MODEL)/*.cpp) src/main.cpp
 HDR      := $(wildcard src/core/*.h src/models/$(MODEL)/*.h)
 

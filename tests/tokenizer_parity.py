@@ -9,6 +9,9 @@ import glob, json, os, random, subprocess, sys, tempfile
 from tokenizers import Tokenizer, models, pre_tokenizers, decoders, trainers, Regex
 
 bin_, real = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
+if not os.path.exists(bin_) and os.path.exists(bin_ + ".exe"):
+    bin_ += ".exe"  # Windows
+bin_ = os.path.abspath(bin_)  # Windows cannot launch "dir/prog" with a forward slash
 MAIN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*"
         r"|\s*[\r\n]+|\s+(?!\S)|\s+")
 

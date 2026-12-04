@@ -4,10 +4,10 @@
 // Two stores implement the same interface:
 //
 //   MmapStore   the whole file is mapped; the OS page cache decides what stays resident.
-//               Fastest when RAM is plentiful. Prefetch is an madvise(WILLNEED) hint.
+//               Fastest when RAM is plentiful. Prefetch is an OS read-ahead hint.
 //
-//   CacheStore  a fixed arena of expert slots, filled by I/O threads with pread
-//               (O_DIRECT when the filesystem allows, so the budget is honest and the page
+//   CacheStore  a fixed arena of expert slots, filled by I/O threads with positional reads
+//               (uncached when the filesystem allows, so the budget is honest and the page
 //               cache does not quietly double it). LRU with pinning; demand loads jump the
 //               queue, prefetches wait behind them.
 //
@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "platform.h"
 
 namespace elserv {
 
@@ -80,7 +81,7 @@ class CacheStore : public ExpertStore {
     const uint8_t* acquire(int key) override;
     void release(int key) override;
     int capacity() const override { return nslots_; }
-    const char* name() const override { return direct_ ? "stream(O_DIRECT)" : "stream"; }
+    const char* name() const override { return direct_ ? "stream(direct)" : "stream"; }
     double resident_bytes() const override { return (double)nslots_ * stride_; }
     // Pin a set of experts permanently (e.g. a measured hot set). Returns how many fit.
     int pin_permanent(const std::vector<int>& keys);
@@ -90,7 +91,7 @@ class CacheStore : public ExpertStore {
     int slot_for_locked(int key, bool speculative);  // -1 if none evictable
     void io_loop();
 
-    int fd_ = -1;
+    File file_;
     bool direct_ = false;
     uint64_t off_, stride_, bytes_;
     int nkeys_, nslots_;

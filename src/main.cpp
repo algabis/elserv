@@ -1,10 +1,10 @@
 // main.cpp - elserv CLI (current adapter: MiniCPM5-MoE, packed as one .mc5 file).
-#include <sys/resource.h>
 #include <cstdio>
 #include <iostream>
 #include <string>
 #include <vector>
 #include "model.h"
+#include "platform.h"
 #include "sampler.h"
 #include "tokenizer.h"
 
@@ -40,7 +40,7 @@ memory and speed:
   --prefetch-depth N    router lookahead layers (default 1, 0 = off)
   --prefetch-extra N    extra speculative experts per layer (default 4)
   --chunk N             prefill batch size (default 64)
-  --no-direct           do not use O_DIRECT for expert reads
+  --no-direct           do not bypass the OS page cache for expert reads
   --kv-f32              f32 KV cache (default f16)
   --trace-experts FILE  record routed experts per decode step (for tools/sim_cache.py)
 
@@ -49,12 +49,6 @@ other:
   --stats               print timing, cache and prefetch statistics
   --tokens a,b,c --dump-logits FILE [--decode]    test hooks
 )";
-
-static double peak_rss_bytes() {
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
-    return (double)ru.ru_maxrss * 1024.0;
-}
 
 // Prints bytes as they arrive but never splits a UTF-8 sequence.
 struct Utf8Out {

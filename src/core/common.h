@@ -12,14 +12,38 @@
 #include <immintrin.h>
 #define ELSERV_X86 1
 #endif
-#if defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #define ELSERV_NEON 1
 #endif
 
+// Instruction-set features as one set of names for every compiler. GCC and Clang define
+// __FMA__/__F16C__/__AVXVNNI__ from -m flags; MSVC only defines __AVX2__ for /arch:AVX2
+// (which permits FMA and F16C), and needs ELSERV_AVXVNNI from the build for VNNI.
+#if defined(__FMA__) || (defined(_MSC_VER) && defined(__AVX2__))
+#define ELSERV_FMA 1
+#endif
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+#define ELSERV_F16C 1
+#endif
+#if defined(__AVXVNNI__) && !defined(ELSERV_AVXVNNI)
+#define ELSERV_AVXVNNI 1
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define ELSERV_PRINTF(a, b) __attribute__((format(printf, a, b)))
+#define ELSERV_PREFETCH(p) __builtin_prefetch((p), 0, 3)
+#elif defined(ELSERV_X86)
+#define ELSERV_PRINTF(a, b)
+#define ELSERV_PREFETCH(p) _mm_prefetch((const char*)(p), _MM_HINT_T0)
+#else
+#define ELSERV_PRINTF(a, b)
+#define ELSERV_PREFETCH(p) ((void)(p))
+#endif
+
 namespace elserv {
 
-[[noreturn]] inline void die(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+[[noreturn]] inline void die(const char* fmt, ...) ELSERV_PRINTF(1, 2);
 [[noreturn]] inline void die(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -55,8 +79,8 @@ inline float f16_to_f32(uint16_t h) {
 }
 
 inline uint16_t f32_to_f16(float f) {
-#if defined(__F16C__)
-    return _cvtss_sh(f, 0);
+#if defined(ELSERV_F16C)
+    return (uint16_t)_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(f), 0), 0);
 #else
     uint32_t x;
     memcpy(&x, &f, 4);

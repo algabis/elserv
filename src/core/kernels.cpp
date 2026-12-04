@@ -35,7 +35,7 @@ size_t row_bytes(DType t, int cols) {
 
 const char* kernel_isa() {
 #if defined(ELSERV_X86) && defined(__AVX2__)
-#if defined(__AVXVNNI__) || defined(__AVX512VNNI__)
+#if defined(ELSERV_AVXVNNI) || defined(__AVX512VNNI__)
     return "avx2+fma+vnni";
 #else
     return "avx2+fma";
@@ -52,8 +52,8 @@ const char* kernel_isa() {
 }
 
 static inline float h2f(uint16_t h) {
-#if defined(__F16C__)
-    return _cvtsh_ss(h);
+#if defined(ELSERV_F16C)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
 #else
     return f16_to_f32(h);
 #endif
@@ -124,7 +124,7 @@ static inline float hsum256(__m256 v) {
 }
 // u8 x s8 -> 8 x int32 partial sums
 static inline __m256i dot_u8s8(__m256i u, __m256i s) {
-#if defined(__AVXVNNI__)
+#if defined(ELSERV_AVXVNNI)
     return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s);
 #elif defined(__AVX512VNNI__) && defined(__AVX512VL__)
     return _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s);
@@ -339,7 +339,7 @@ void dequant_row(DType wt, const void* wrow, float* y, int n) {
 
 void f32_to_f16_row(const float* x, uint16_t* y, int n) {
     int i = 0;
-#if defined(__F16C__)
+#if defined(ELSERV_F16C)
     for (; i + 8 <= n; i += 8)
         _mm_storeu_si128((__m128i*)(y + i), _mm256_cvtps_ph(_mm256_loadu_ps(x + i), _MM_FROUND_TO_NEAREST_INT));
 #endif
@@ -348,7 +348,7 @@ void f32_to_f16_row(const float* x, uint16_t* y, int n) {
 
 float dot_f16_f32(const uint16_t* a, const float* b, int n) {
     int i = 0;
-#if defined(__F16C__) && defined(__FMA__)
+#if defined(ELSERV_F16C) && defined(ELSERV_FMA)
     __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
     for (; i + 16 <= n; i += 16) {
         acc0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(a + i))), _mm256_loadu_ps(b + i), acc0);
@@ -370,7 +370,7 @@ float dot_f16_f32(const uint16_t* a, const float* b, int n) {
 
 void axpy_f16(float* y, const uint16_t* x, float a, int n) {
     int i = 0;
-#if defined(__F16C__) && defined(__FMA__)
+#if defined(ELSERV_F16C) && defined(ELSERV_FMA)
     __m256 va = _mm256_set1_ps(a);
     for (; i + 8 <= n; i += 8)
         _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(x + i))),

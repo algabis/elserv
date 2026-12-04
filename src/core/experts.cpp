@@ -1,11 +1,5 @@
 // experts.cpp - mmap and streaming expert stores.
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
 #include "experts.h"
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <unistd.h>
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -21,9 +15,7 @@ MmapStore::MmapStore(const uint8_t* base, uint64_t offset, uint64_t stride, uint
 void MmapStore::prefetch(const int* keys, int n) {
     if (!advise_) return;
     for (int i = 0; i < n; i++) {
-        uintptr_t p = (uintptr_t)(base_ + off_ + (uint64_t)keys[i] * stride_);
-        uintptr_t pg = p & ~(uintptr_t)4095;
-        madvise((void*)pg, bytes_ + (p - pg), MADV_WILLNEED);
+        advise_willneed(base_ + off_ + (uint64_t)keys[i] * stride_, bytes_);
     }
 }
 
@@ -39,30 +31,15 @@ CacheStore::CacheStore(const std::string& path, uint64_t offset, uint64_t stride
                        int nkeys, int nslots, int io_threads, bool direct)
     : off_(offset), stride_(stride), bytes_(bytes), nkeys_(nkeys), nslots_(nslots) {
     if (nslots_ < 1) die("expert cache needs at least one slot");
-#ifdef O_DIRECT
-    if (direct) {
-        fd_ = open(path.c_str(), O_RDONLY | O_DIRECT);
-        direct_ = fd_ >= 0 && (offset % 4096 == 0) && (stride % 4096 == 0);
-        if (fd_ >= 0 && !direct_) { close(fd_); fd_ = -1; }
-    }
-#else
-    (void)direct;
-#endif
-    if (fd_ < 0) {
-        fd_ = open(path.c_str(), O_RDONLY);
-        if (fd_ < 0) die("cannot open %s", path.c_str());
-#if defined(POSIX_FADV_RANDOM)
-        posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
-#elif defined(__APPLE__)
-        fcntl(fd_, F_NOCACHE, 1);  // macOS: closest thing to O_DIRECT
-#endif
-    }
+    // Direct (uncached) reads keep the memory budget honest, but need 4 KB alignment.
+    direct = direct && offset % 4096 == 0 && stride % 4096 == 0;
+    if (!file_.open(path, direct)) die("cannot open %s", path.c_str());
+    direct_ = file_.direct();
+    if (!direct_) file_.advise_random();
     size_t want = (size_t)nslots_ * stride_;
-    arena_ = (uint8_t*)aligned_alloc(4096, (want + 4095) / 4096 * 4096);
+    arena_ = (uint8_t*)aligned_malloc(4096, (want + 4095) / 4096 * 4096);
     if (!arena_) die("cannot allocate %s for the expert cache", human_bytes(want).c_str());
-#ifdef MADV_HUGEPAGE
-    madvise(arena_, want, MADV_HUGEPAGE);
-#endif
+    advise_hugepage(arena_, want);
     key_slot_.assign(nkeys_, -1);
     slot_key_.assign(nslots_, -1);
     state_.assign(nslots_, EMPTY);
@@ -81,8 +58,7 @@ CacheStore::~CacheStore() {
     }
     io_cv_.notify_all();
     for (auto& t : io_) t.join();
-    free(arena_);
-    if (fd_ >= 0) close(fd_);
+    aligned_free(arena_);
 }
 
 int CacheStore::slot_for_locked(int key, bool speculative) {
@@ -210,13 +186,7 @@ void CacheStore::io_loop() {
         const uint64_t off = off_ + (uint64_t)job.first * stride_;
         uint8_t* dst = arena_ + (size_t)job.second * stride_;
         const size_t len = direct_ ? stride_ : bytes_;
-        size_t done = 0;
-        while (done < len) {
-            ssize_t r = pread(fd_, dst + done, len - done, off + done);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) die("expert read failed at offset %llu", (unsigned long long)(off + done));
-            done += (size_t)r;
-        }
+        file_.read_at(dst, len, off);
         {
             std::lock_guard<std::mutex> lk(mu_);
             state_[job.second] = READY;

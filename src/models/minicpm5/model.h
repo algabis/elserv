@@ -20,6 +20,7 @@
 #include "experts.h"
 #include "json.h"
 #include "kernels.h"
+#include "platform.h"
 #include "threadpool.h"
 
 namespace elserv {
@@ -118,9 +119,9 @@ class Model {
     DType expert_t_;
     uint64_t expert_off_ = 0, expert_stride_ = 0, expert_gu_bytes_ = 0, expert_bytes_ = 0;
 
-    int fd_ = -1;
-    uint8_t* map_ = nullptr;
-    size_t map_size_ = 0;
+    File file_;
+    Mapping mapping_;
+    const uint8_t* map_ = nullptr;
     std::vector<void*> owned_;
     double resident_trunk_ = 0, kv_bytes_ = 0, scratch_bytes_ = 0;
     std::string path_;

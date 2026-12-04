@@ -18,7 +18,7 @@ struct Sampler {
         uint64_t old = state;
         state = old * 6364136223846793005ULL + inc;
         uint32_t xs = (uint32_t)(((old >> 18u) ^ old) >> 27u), rot = (uint32_t)(old >> 59u);
-        return (xs >> rot) | (xs << ((-rot) & 31));
+        return (xs >> rot) | (xs << ((0u - rot) & 31));
     }
     float uniform() { return (next() >> 8) * (1.0f / 16777216.0f); }
 
