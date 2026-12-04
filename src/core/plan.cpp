@@ -1,5 +1,6 @@
 // plan.cpp - the cost model and solver. See plan.h.
 #include "plan.h"
+#include "gpu.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -137,7 +138,7 @@ Plan make_plan(const MachineProfile& m, const Footprint& f) {
     p.reasons.push_back(fmt("predicted decode %.1f tok/s: %s of weights per token at %.0f GB/s", p.predicted_decode_tps,
                             human_bytes(bytes_tok).c_str(), bw / GB));
 
-    // ---- GPU: what it would take on, once its backend exists
+    // ---- GPU: what it takes on (applied at load when this build has the backend)
     if (m.primary_gpu >= 0) {
         const GpuInfo& g = m.gpus[m.primary_gpu];
         const double vram = (double)(g.vram_free ? g.vram_free : g.vram_total) - 0.6 * GB;
@@ -148,14 +149,18 @@ Plan make_plan(const MachineProfile& m, const Footprint& f) {
             const double cover = (double)hot / std::max(1, f.experts_total);  // uniform: conservative
             const double cpu_bytes = (1 - cover) * expert_bytes_tok;
             const double gpu_bw = (g.vram_gbs_spec > 0 ? g.vram_gbs_spec : 200) * GB * 0.6;
-            const double t_gpu = (dense + cover * expert_bytes_tok) / gpu_bw;
-            const double t_cpu = cpu_bytes / bw;
-            p.notes.push_back(fmt("%s %s (%s free): would hold attention, shared experts and output head (%s) "
-                                  "plus %d hot experts (%.0f%%); predicted ~%.0f tok/s. Needs the %s backend, "
-                                  "not built yet.",
+            // Per MoE layer the trunk runs first, then the CPU's experts alongside the GPU's,
+            // then a handoff back (measured ~0.2 ms on a laptop under Windows).
+            const double t_trunk = dense / gpu_bw;
+            const double t_experts = std::max(cpu_bytes / bw, cover * expert_bytes_tok / gpu_bw);
+            const double t_sync = 0.2e-3 * f.moe_layers;
+            const bool built = g.api == gpu::api();
+            p.notes.push_back(fmt("%s %s (%s free): attention, shared experts and output head (%s) plus %d experts "
+                                  "(%.0f%%) in VRAM; predicted ~%.0f tok/s. %s",
                                   g.api.c_str(), g.name.c_str(), human_bytes((double)g.vram_free).c_str(),
-                                  human_bytes(dense).c_str(), hot, 100 * cover, 1.0 / std::max(t_gpu, t_cpu),
-                                  g.api.c_str()));
+                                  human_bytes(dense).c_str(), hot, 100 * cover, 1.0 / (t_trunk + t_experts + t_sync),
+                                  built ? "Applied at load (--gpu off for CPU only)."
+                                        : ("Needs the " + g.api + " backend; this build has none.").c_str()));
         } else {
             p.notes.push_back(fmt("%s %s: too little free VRAM for the attention weights; CPU only",
                                   g.api.c_str(), g.name.c_str()));

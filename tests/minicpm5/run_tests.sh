@@ -20,7 +20,8 @@ done
 "$PY" tools/minicpm5/convert.py "$W/ref" "$W/q4.mc5" --experts q4_0 --trunk q8_0 >/dev/null
 TOK=$("$PY" -c "import json;print(','.join(map(str,json.load(open('$W/ref/golden.json'))['tokens'])))")
 G="$W/ref/golden.json"
-run() { "$BIN" --ctx 64 "$@" 2>/dev/null; }
+run() { "$BIN" --ctx 64 --gpu off "$@" 2>/dev/null; }
+rung() { "$BIN" --ctx 64 "$@" 2>>"$W/gpu.log"; }  # GPU when there is one
 
 echo "== accuracy vs transformers (40 positions, every logit)"
 "$PY" tools/minicpm5/quant_reference.py "$W/ref" "$W/g_bf16.json" --experts bf16 --trunk bf16 2>/dev/null
@@ -60,5 +61,32 @@ if cmp -s "$W/p1.bin" "$W/p2.bin"; then echo "PASS byte-identical: prefill, grou
 # prefill on a different thread count than decode (threads outside the active set park)
 run -m "$W/q4.mc5" --tokens "$TOK" --dump-logits "$W/p3.bin" -t 1 --threads-prefill 3
 if cmp -s "$W/p1.bin" "$W/p3.bin"; then echo "PASS byte-identical: prefill on 3 threads, decode on 1"; else echo "FAIL prefill thread split differs"; fail=1; fi
+
+echo "== gpu: trunk, KV cache and experts in VRAM, the rest on the CPU (skipped without a GPU)"
+if rung -m "$W/q4.mc5" --tokens "$TOK" --dump-logits "$W/g1.bin" && grep -q '^gpu: ' "$W/gpu.log"; then
+    # The GPU keeps activations in f32 where the CPU rounds them to 8 bits, so compare with a
+    # reference that does not quantize activations (CPU-run experts still do: small gap).
+    "$PY" tools/minicpm5/quant_reference.py "$W/ref" "$W/g_q4f.json" --experts q4_0 --trunk q8_0 2>/dev/null
+    # All in VRAM: only f16 KV and summation order differ from the reference -> tight.
+    gs() { check "$PY" tests/minicpm5/compare.py "$W/g_q4f.json" "$1" --label "$2" --max-rel 1e-2; }
+    # Experts on the CPU round activations to 8 bits: a rounding flip can re-route a token at
+    # one position, so judge by the median position (as the CPU quantized tests do).
+    gq() { check "$PY" tests/minicpm5/compare.py "$W/g_q4f.json" "$1" --label "$2" --max-rel 99 --min-median-cos 0.9995 --min-top1 0.9; }
+    gs "$W/g1.bin" "gpu prefill, all experts in VRAM"
+    rung -m "$W/q4.mc5" --tokens "$TOK" --decode --dump-logits "$W/g2.bin"; gs "$W/g2.bin" "gpu token-by-token decode"
+    rung -m "$W/q4.mc5" --tokens "$TOK" --chunk 7 --dump-logits "$W/g3.bin"; gs "$W/g3.bin" "gpu prefill, chunks of 7"
+    ELSERV_GPU_ATTN_SPLIT_MIN=2 rung -m "$W/q4.mc5" --tokens "$TOK" --decode --dump-logits "$W/g9.bin"
+    gs "$W/g9.bin" "gpu decode, attention split over blocks"
+    rung -m "$W/q4.mc5" --tokens "$TOK" --gpu-experts 0 --dump-logits "$W/g4.bin"; gq "$W/g4.bin" "gpu trunk, all experts on the CPU"
+    rung -m "$W/q4.mc5" --tokens "$TOK" --gpu-experts 64 --decode --dump-logits "$W/g5.bin"; gq "$W/g5.bin" "gpu, half the experts in VRAM, decode"
+    rung -m "$W/f32.mc5" --tokens "$TOK" --dump-logits "$W/g6.bin"
+    check "$PY" tests/minicpm5/compare.py "$G" "$W/g6.bin" --label "gpu f32 weights, f16 KV" --max-rel 5e-3
+    rung -m "$W/q4.mc5" --tokens "$TOK" --gpu-experts 64 --decode --dump-logits "$W/g7.bin"
+    if cmp -s "$W/g5.bin" "$W/g7.bin"; then echo "PASS byte-identical: gpu run repeated"; else echo "FAIL gpu run not repeatable"; fail=1; fi
+    rung -m "$W/bf16.mc5" --tokens "$TOK" --dump-logits "$W/g8.bin"
+    check "$PY" tests/minicpm5/compare.py "$W/g_bf16.json" "$W/g8.bin" --label "bf16 weights: falls back to the CPU" --max-rel 5e-3
+else
+    echo "   skipped: $(grep -m1 -iE 'gpu|cuda' "$W/gpu.log" || echo 'no GPU backend in this build')"
+fi
 
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME TESTS FAILED"; exit 1; }

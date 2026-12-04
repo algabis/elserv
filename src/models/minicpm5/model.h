@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include "experts.h"
+#include "gpu.h"
 #include "json.h"
 #include "kernels.h"
 #include "plan.h"
@@ -72,12 +73,16 @@ struct Options {
     int prefill_chunk = 64;
     bool verbose = true;
     std::string trace_path;     // append routed (layer, expert) ids per decode step
+    std::string gpu = "auto";   // auto: use a GPU if one is available | off
+    double gpu_reserve = 512e6; // VRAM left free (other apps, driver, fragmentation)
+    int gpu_experts = -1;       // routed experts to keep in VRAM (-1: as many as fit)
 };
 
 struct RunStats {
     uint64_t predicted = 0, predicted_correct = 0;  // router lookahead recall
     uint64_t prefetch_skipped = 0;                  // layers where low recall throttled prefetch
     double t_attn = 0, t_moe = 0, t_head = 0, t_dense = 0;
+    uint64_t gpu_expert_runs = 0, cpu_expert_runs = 0;  // routed (token, expert) pairs by device
 };
 
 class Model {
@@ -115,6 +120,7 @@ class Model {
     std::string describe() const;
     ThreadPool& pool() { return *pool_; }
     int ctx() const { return opt_.ctx; }
+    bool on_gpu() const { return gpu_; }
     std::string blob(const std::string& name) const;  // embedded file, "" if absent
     size_t moe_layers() const { size_t n = 0; for (bool b : cfg_.moe) n += b; return n; }
     double expert_block_bytes() const { return (double)expert_stride_; }
@@ -129,6 +135,21 @@ class Model {
     void attention(int l, int T, int pos);
     void dense_mlp(const Tensor& g, const Tensor& u, const Tensor& d, int T, float* out, bool accumulate);
     void moe(int l, int T);
+    void router_logits(int l, int T);
+    // Route from rlog_, run the routed experts on the CPU (and, with a GPU, queue the ones
+    // resident in VRAM there), combine the CPU part into mlp_out_.
+    void moe_routed(int l, int T);
+
+    // ---- GPU path: trunk, KV cache and the hottest experts in VRAM, other experts on the CPU
+    bool gpu_init();
+    void gpu_load();
+    void forward_gpu(const int* tokens, int n, int pos, float* logits, bool all_logits);
+    const void* gpu_upload(const Tensor& t);
+    const float* gpu_upload_f32(const float* p, size_t n);
+    void rope_tables(int T, int pos);
+    // Queue the routed experts marked on_gpu (all resident in VRAM) and add their weighted
+    // sum to the GPU hidden state.
+    void gpu_routed_experts(int l, int T, const std::vector<char>& on_gpu);
     void predict_and_prefetch(int l);
     void route(int l, const float* x, int* idx, float* w);
 
@@ -172,6 +193,31 @@ class Model {
     uint64_t decode_steps_ = 0;
     FILE* trace_ = nullptr;
     RunStats rs_;
+
+    struct GpuLayer {
+        const void *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr;
+        const void *gate = nullptr, *up = nullptr, *down = nullptr;
+        const void *router = nullptr, *sh_gate = nullptr, *sh_up = nullptr, *sh_down = nullptr;
+        const float *in_norm = nullptr, *post_norm = nullptr;
+    };
+    bool gpu_ = false;
+    gpu::Info gpu_info_;
+    std::vector<GpuLayer> GL_;
+    const void* g_head_ = nullptr;
+    const float* g_final_norm_ = nullptr;
+    uint16_t *g_kc_ = nullptr, *g_vc_ = nullptr;
+    float *g_h_ = nullptr, *g_xn_ = nullptr, *g_qg_ = nullptr, *g_kb_ = nullptr, *g_vb_ = nullptr, *g_att_ = nullptr;
+    float *g_g_ = nullptr, *g_u_ = nullptr, *g_hh_ = nullptr, *g_mo_ = nullptr, *g_rlog_ = nullptr;
+    float *g_logits_ = nullptr, *g_cs_ = nullptr, *g_sn_ = nullptr;
+    float *g_eg_ = nullptr, *g_eh_ = nullptr, *g_ey_ = nullptr;  // GPU experts: gate|up, h, y
+    uint8_t* g_elist_ = nullptr;                                 // expert work list (device)
+    float *p_xn_ = nullptr, *p_rlog_ = nullptr, *p_mo_ = nullptr, *p_logits_ = nullptr, *p_rope_ = nullptr;
+    uint8_t* p_elist_ = nullptr;                                 // expert work list (pinned host)
+    gpu::Event* g_ev_ = nullptr;
+    std::vector<void*> g_allocs_;
+    std::vector<const uint8_t*> g_expert_;  // per expert key: block in VRAM, or nullptr
+    int g_expert_count_ = 0;
+    double g_trunk_bytes_ = 0, g_kv_bytes_ = 0, g_expert_bytes_ = 0, g_scratch_bytes_ = 0;
 };
 
 }  // namespace elserv

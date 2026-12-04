@@ -53,7 +53,9 @@ safetensors, numpy).
 
 ## Quick start (Windows)
 
-Needs Visual Studio 2022 or newer with the C++ tools (no CMake required).
+Needs Visual Studio 2022 or newer with the C++ tools (no CMake required). With the CUDA
+Toolkit installed, `build.bat` also builds the CUDA backend (Turing to Blackwell); the binary
+still runs, on the CPU, on machines without an NVIDIA GPU.
 
 ```console
 > build.bat vnni                      :: or plain `build.bat` on CPUs without AVX-VNNI
@@ -98,8 +100,12 @@ timers cost two clock reads per op, under 0.1% of a decode step.
    GPU placement (attention, KV cache and hot experts in VRAM) is already in the cost model and
    is applied once a GPU backend lands.
 3. **GPU backends**, chosen in this order: CUDA on NVIDIA, else Vulkan, else Metal, else CPU only.
-   Attention, the trunk and the most-used experts go to the GPU; the rest run on the CPU at the
-   same time.
+   CUDA works (first version): the trunk, KV cache and as many experts as fit go to VRAM, the
+   other experts run on the CPU at the same time; no flags. Laptop RTX 5050 8 GB: decode 46-52
+   tok/s (CPU only: 21-24), prefill 147-156 tok/s ([results](docs/results/minicpm5-laptop-gpu-2026-12-05.md)).
+   Next: prefill entirely on the GPU (stream the CPU-side experts over PCIe in large batches;
+   llama.cpp does and prefills 5x faster), fewer CPU-GPU handoffs per token, an adaptive VRAM
+   expert cache, then Vulkan and Metal behind the same `src/core/gpu.h` interface.
 4. **Model-aware compression.** 8-bit trunk, router kept at full precision, routed experts at
    4 bits with expert-balanced calibration, GPTQ-style rounding and a Hadamard rotation, plus
    per-expert bit allocation by usage and sensitivity.

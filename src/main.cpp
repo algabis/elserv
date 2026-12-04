@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <sstream>
 #include "diag.h"
+#include "gpu.h"
 #include "model.h"
 #include "plan.h"
 #include "platform.h"
@@ -58,6 +59,12 @@ memory and speed:
   --no-direct           do not bypass the OS page cache for expert reads
   --kv-f32              f32 KV cache (default f16)
   --trace-experts FILE  record routed experts per decode step (for tools/sim_cache.py)
+
+gpu (used automatically when the build has a backend and a device is present):
+  --gpu auto|off        off: CPU only
+  --gpu-experts N       routed experts to keep in VRAM (default: as many as fit)
+  --gpu-reserve SIZE    VRAM to leave free (default 512M)
+  --gpu-profile         time every GPU kernel on the device (shown by --stats, in --diag-json)
 
 diagnostics:
   --stats               per-op time, bytes and GB/s for prefill and decode, thread-pool
@@ -410,7 +417,7 @@ int main(int argc, char** argv) {
     bool user_threads = false, user_tp = false, user_mode = false, user_mem = false, user_ctx = false, no_plan = false;
     std::string model, tokens_s, dump, prompt, system, tok_path;
     bool decode = false, raw = false, interactive = false, stats = false, no_think = false, hide_think = false;
-    bool ignore_eos = false;
+    bool ignore_eos = false, gpu_profile = false;
     std::string diag_json;
     int n_predict = 512, bench = 0, top_k = 0;
     float temp = 1.0f, top_p = 0.95f, rep = 1.0f;
@@ -459,6 +466,10 @@ int main(int argc, char** argv) {
         else if (a == "--prefetch-extra") opt.prefetch_extra = atoi(next());
         else if (a == "--no-direct") opt.direct_io = false;
         else if (a == "--trace-experts") opt.trace_path = next();
+        else if (a == "--gpu") opt.gpu = next();
+        else if (a == "--gpu-experts") opt.gpu_experts = atoi(next());
+        else if (a == "--gpu-reserve") opt.gpu_reserve = parse_bytes(next());
+        else if (a == "--gpu-profile") gpu_profile = true;
         else die("unknown option %s (see --help)", a.c_str());
     }
     if (model.empty()) { fputs(kUsage, stderr); return 2; }
@@ -478,6 +489,7 @@ int main(int argc, char** argv) {
     double t0 = now_s();
     Model m(model, opt);
     const double load_s = now_s() - t0;
+    gpu::profile(gpu_profile);
     fprintf(stderr, "%s\n", m.describe().c_str());
     m.print_memory();
     fprintf(stderr, "loaded in %.2fs\n", load_s);
@@ -514,6 +526,7 @@ int main(int argc, char** argv) {
             if (user_threads) m.set_threads(opt.threads, plan.threads_prefill);
             if (user_tp) m.set_threads(plan.threads_decode, opt.threads_prefill);
         }
+        plan.backend = m.on_gpu() ? gpu::api() : "cpu";
         fputs(plan.summary().c_str(), stderr);
         diag::note("plan.mode", plan.mode);
     }

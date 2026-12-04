@@ -28,6 +28,7 @@ struct Footprint {
     double expert_bytes = 0;      // one routed expert block on disk
     int experts_total = 0;        // routed experts over all layers (cache keys)
     int experts_per_token = 0;    // routed experts one token touches over all layers
+    int moe_layers = 0;           // layers with routed experts (one CPU/GPU handoff each)
     double kv_bytes_per_token = 0;
     int max_ctx = 0;
 };

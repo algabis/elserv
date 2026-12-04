@@ -71,6 +71,7 @@ std::string f(const char* fmt, ...) {
 }
 
 bool is_op(const std::string& n) { return n.rfind("op.", 0) == 0; }
+bool is_gk(const std::string& n) { return n.rfind("gk.", 0) == 0; }  // GPU kernels (device time)
 
 }  // namespace
 
@@ -214,6 +215,19 @@ std::string report_text() {
                    c->seconds[p] > 0 ? c->bytes[p] / c->seconds[p] / 1e9 : 0.0, 100 * c->seconds[p] / total);
         o << f("  %-22s %8s %9.3f %10s %9s %6.1f%%\n", "(not in an op)", "", 1e3 * (total - sum) / tok, "", "",
                100 * (total - sum) / total);
+        std::vector<const Counter*> gks;
+        double gsum = 0;
+        for (auto& c : s.counters)
+            if (is_gk(c.name) && c.calls[p]) { gks.push_back(&c); gsum += c.seconds[p]; }
+        if (!gks.empty()) {
+            std::sort(gks.begin(), gks.end(), [&](const Counter* a, const Counter* b) { return a->seconds[p] > b->seconds[p]; });
+            o << f("  gpu kernels (device time %.3f ms/token = %.1f%% of the phase; the rest the GPU is idle or the host waits):\n",
+                   1e3 * gsum / tok, 100 * gsum / total);
+            for (const Counter* c : gks)
+                o << f("    %-22s %8llu %9.3f %10.2f %9.1f %6.1f%%\n", c->name.c_str() + 3, (unsigned long long)c->calls[p],
+                       1e3 * c->seconds[p] / tok, c->bytes[p] / tok / 1e6,
+                       c->seconds[p] > 0 ? c->bytes[p] / c->seconds[p] / 1e9 : 0.0, 100 * c->seconds[p] / total);
+        }
         const PoolStats& ps = s.pool;
         if (ps.jobs[p])
             o << f("  thread pool: %.0f jobs/token, %.1f tasks/job, straggler wait %.3f ms/token (%.1f%% of the phase)\n",
@@ -222,7 +236,7 @@ std::string report_text() {
     }
     bool other = false;
     for (auto& c : s.counters) {
-        if (is_op(c.name) || c.name == "model.forward" || !(c.calls[0] + c.calls[1])) continue;
+        if (is_op(c.name) || is_gk(c.name) || c.name == "model.forward" || !(c.calls[0] + c.calls[1])) continue;
         if (!other) { o << "other components:\n"; other = true; }
         const uint64_t n = c.calls[0] + c.calls[1];
         const double t = c.seconds[0] + c.seconds[1], b = c.bytes[0] + c.bytes[1];

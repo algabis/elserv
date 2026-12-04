@@ -1,0 +1,52 @@
+// gpu_none.cpp - linked when no GPU backend is compiled in: nothing is available and
+// nothing is ever called (callers check available() first).
+#include "gpu.h"
+#include "common.h"
+
+namespace elserv {
+namespace gpu {
+
+Info init(int) {
+    Info i;
+    i.api = "none";
+    i.error = "this build has no GPU backend";
+    return i;
+}
+bool available() { return false; }
+const char* api() { return "none"; }
+double vram_free() { return 0; }
+double vram_used_by_us() { return 0; }
+
+[[noreturn]] static void none() { die("internal: GPU operation called in a build without a GPU backend"); }
+
+void* alloc(size_t) { return nullptr; }
+void free(void*) {}
+void* host_alloc(size_t) { return nullptr; }
+void host_free(void*) {}
+void upload(void*, const void*, size_t) { none(); }
+void h2d(void*, const void*, size_t) { none(); }
+void d2h(void*, const void*, size_t) { none(); }
+void memset0(void*, size_t) { none(); }
+struct Event {};
+Event* event_create() { return nullptr; }
+void event_destroy(Event*) {}
+void record(Event*) { none(); }
+void wait(Event*) { none(); }
+void sync() {}
+void flush() {}
+void profile(bool) {}
+bool profiling() { return false; }
+void label(const char*) {}
+void rmsnorm(const float*, const float*, float*, int, int, float) { none(); }
+void matvec(DType, const void*, int, int, const float*, int, int, float*, int, bool) { none(); }
+void matvec_batched(DType, const void* const*, int, int, const float*, int, const int*, int, float*, int) { none(); }
+void silu_mul(const float*, const float*, int, float*, int, int) { none(); }
+void add(float*, const float*, const float*, size_t) { none(); }
+void rope_kv(float*, int, int, int, float*, const float*, int, int, int, int, const float*, const float*, uint16_t*,
+             uint16_t*, int, int) { none(); }
+void attention(const float*, int, int, int, const uint16_t*, const uint16_t*, int, int, int, int, int, int, int,
+               float*) { none(); }
+void weighted_sum(const float*, int, const float*, const int*, int, int, float*, bool) { none(); }
+
+}  // namespace gpu
+}  // namespace elserv

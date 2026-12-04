@@ -25,7 +25,9 @@ Model::Model(const std::string& path, const Options& opt) : opt_(opt), path_(pat
     tp_ = opt_.threads_prefill > 0 ? opt_.threads_prefill : td_;
     pool_.reset(new ThreadPool(std::max(td_, tp_)));
     diag::log("load", "thread pool %d (decode %d, prefill %d)", pool_->size(), td_, tp_);
+    gpu_ = opt_.gpu != "off" && gpu_init();
     load(path);
+    if (gpu_) gpu_load();
     diag::snapshot("after load");
 }
 
@@ -55,6 +57,17 @@ void Model::publish_diag() const {
     diag::gauge("threads.decode", td_);
     diag::gauge("threads.prefill", tp_);
     diag::gauge("ctx", opt_.ctx);
+    if (gpu_) {
+        diag::note("gpu", std::string(gpu::api()) + " " + gpu_info_.name);
+        diag::gauge("gpu.vram_trunk_bytes", g_trunk_bytes_);
+        diag::gauge("gpu.vram_kv_bytes", g_kv_bytes_);
+        diag::gauge("gpu.vram_experts_bytes", g_expert_bytes_);
+        diag::gauge("gpu.vram_scratch_bytes", g_scratch_bytes_);
+        diag::gauge("gpu.vram_used_bytes", gpu::vram_used_by_us());
+        diag::gauge("gpu.experts_resident", g_expert_count_);
+        const double runs = (double)(rs_.gpu_expert_runs + rs_.cpu_expert_runs);
+        if (runs > 0) diag::gauge("gpu.expert_share", rs_.gpu_expert_runs / runs);
+    }
 }
 
 void Model::set_threads(int decode, int prefill) {
@@ -89,6 +102,7 @@ Footprint Model::footprint(const std::string& path) {
     const int n_moe = (int)ex["layers"].size(), E = (int)ex["n_experts"].i64();
     fp.experts_total = n_moe * E;
     fp.experts_per_token = n_moe * (int)c["topk"].i64();
+    fp.moe_layers = n_moe;
     // Every token reads all tensors except the embedding table (one row) and the routed experts.
     double dense = 0;
     for (auto& kv : H["tensors"].o)
@@ -106,6 +120,13 @@ Footprint Model::footprint(const std::string& path) {
 }
 
 Model::~Model() {
+    if (gpu_) {
+        gpu::sync();
+        for (void* p : g_allocs_) gpu::free(p);
+        gpu::host_free(p_xn_); gpu::host_free(p_rlog_); gpu::host_free(p_mo_); gpu::host_free(p_logits_);
+        gpu::host_free(p_rope_); gpu::host_free(p_elist_);
+        gpu::event_destroy(g_ev_);
+    }
     store_.reset();
     if (trace_) fclose(trace_);
     for (void* p : owned_) aligned_free(p);
@@ -177,6 +198,10 @@ void Model::load(const std::string& path) {
 
     const int D = g.head_dim, Hd = g.hidden, shI = g.moe_inter * g.n_shared;
     Tmax_ = std::max(1, opt_.prefill_chunk);
+    if (gpu_ && opt_.kv_f32) {
+        diag::log("load", "--kv-f32 ignored: the GPU keeps an f16 KV cache");
+        opt_.kv_f32 = false;
+    }
     if (opt_.ctx > g.max_pos) opt_.ctx = (int)g.max_pos;
     const double kv = (double)g.layers * g.kv_heads * opt_.ctx * D * 2 * (opt_.kv_f32 ? 4 : 2);
     kv_bytes_ = kv;
@@ -228,6 +253,18 @@ void Model::load(const std::string& path) {
     final_norm_ = bind_f32(dir, "model.norm.weight", Hd);
     head_ = dir.has("lm_head.weight") ? bind(dir, "lm_head.weight", g.vocab, Hd, true) : embed_;
     if (!dir.has("lm_head.weight") && !mmap_mode_) die("tied embeddings need --mode mmap");
+    if (gpu_) {  // the GPU kernels read f32, q8_0 and q4_0 weights
+        auto ok = [](DType t) { return t == DType::F32 || t == DType::Q8_0 || t == DType::Q4_0; };
+        bool all = ok(expert_t_) && ok(head_.t);
+        for (auto& y : L_) all = all && ok(y.q.t) && ok(y.k.t) && ok(y.v.t) && ok(y.o.t) &&
+                                 (y.moe_idx < 0 ? ok(y.gate.t) && ok(y.up.t) && ok(y.down.t)
+                                                : ok(y.sh_gate.t) && ok(y.sh_up.t) && ok(y.sh_down.t));
+        if (!all) {
+            diag::log("gpu", "weights in a format the GPU kernels do not read (e.g. bf16): running on the CPU");
+            diag::note("gpu", "unused (weight format)");
+            gpu_ = false;
+        }
+    }
     diag::counter("load.bind").calls[diag::phase()]++;
     diag::counter("load.bind").seconds[diag::phase()] += now_s() - t_bind;
     diag::counter("load.bind").bytes[diag::phase()] += resident_trunk_;
@@ -236,7 +273,8 @@ void Model::load(const std::string& path) {
 
     // KV cache and scratch.
     const size_t kvn = (size_t)g.layers * g.kv_heads * opt_.ctx * D;
-    if (opt_.kv_f32) { kc32_.assign(kvn, 0); vc32_.assign(kvn, 0); }
+    if (gpu_) kv_bytes_ = 0;  // the KV cache lives in VRAM
+    else if (opt_.kv_f32) { kc32_.assign(kvn, 0); vc32_.assign(kvn, 0); }
     else { kc16_.assign(kvn, 0); vc16_.assign(kvn, 0); }
     const int T = Tmax_, nh = g.heads, K = g.topk;
     h_.assign((size_t)T * Hd, 0); xn_.assign((size_t)T * Hd, 0); xq_.resize((size_t)T * Hd / QK);
@@ -306,6 +344,13 @@ std::string Model::describe() const {
              store_->name());
     std::string r = b;
     if (!mmap_mode_) r += " (" + std::to_string(store_->capacity()) + " slots)";
+    if (gpu_) {
+        char gb[256];
+        snprintf(gb, sizeof gb, "\ngpu: %s %s | trunk + KV cache + %d of %d routed experts in VRAM (%s)", gpu::api(),
+                 gpu_info_.name.c_str(), g_expert_count_, (int)(moe_layers() * cfg_.n_experts),
+                 human_bytes(gpu::vram_used_by_us()).c_str());
+        r += gb;
+    }
     return r;
 }
 
@@ -564,21 +609,33 @@ void Model::predict_and_prefetch(int l) {
 // ------------------------------------------------------------------ MoE
 
 void Model::moe(int l, int T) {
+    const Layer& y = L_[l];
+    router_logits(l, T);
+    moe_routed(l, T);
+    // shared expert on the same normalised input, added after the routed sum
+    ELSERV_TIMED("op.moe.shared", y.sh_gate.bytes() + y.sh_up.bytes() + y.sh_down.bytes());
+    dense_mlp(y.sh_gate, y.sh_up, y.sh_down, T, mlp_out_.data(), true);
+}
+
+// 1. router logits in fp32 (exactly as the reference: no autocast)
+void Model::router_logits(int l, int T) {
+    const Config& g = cfg_;
+    const Layer& y = L_[l];
+    const int Hd = g.hidden, E = g.n_experts;
+    ELSERV_TIMED("op.moe.router", (double)E * Hd * 4);
+    const int ech = 32, etasks = (E + ech - 1) / ech;
+    pool_->run(T * etasks, [&](int task, int) {
+        const int t = task / etasks, e0 = (task % etasks) * ech, e1 = std::min(E, e0 + ech);
+        for (int e = e0; e < e1; e++)
+            rlog_[(size_t)t * E + e] = dot_f32(y.router + (size_t)e * Hd, xn_.data() + (size_t)t * Hd, Hd);
+    });
+}
+
+void Model::moe_routed(int l, int T) {
     const Config& g = cfg_;
     const Layer& y = L_[l];
     const int Hd = g.hidden, E = g.n_experts, K = g.topk, MI = g.moe_inter;
     const bool q = dtype_quantized(expert_t_);
-
-    // 1. router logits in fp32 (exactly as the reference: no autocast)
-    {
-        ELSERV_TIMED("op.moe.router", (double)E * Hd * 4);
-        const int ech = 32, etasks = (E + ech - 1) / ech;
-        pool_->run(T * etasks, [&](int task, int) {
-            const int t = task / etasks, e0 = (task % etasks) * ech, e1 = std::min(E, e0 + ech);
-            for (int e = e0; e < e1; e++)
-                rlog_[(size_t)t * E + e] = dot_f32(y.router + (size_t)e * Hd, xn_.data() + (size_t)t * Hd, Hd);
-        });
-    }
     {
         ELSERV_TIMED("op.moe.route", 0);
         for (int t = 0; t < T; t++) route(l, &rlog_[(size_t)t * E], &ridx_[(size_t)t * K], &rw_[(size_t)t * K]);
@@ -615,12 +672,21 @@ void Model::moe(int l, int T) {
                 a_of[(size_t)t * K + k] = a;
             }
     }
+    // Experts resident in VRAM run there (queued now, overlapping the CPU work below);
+    // the rest run here. The GPU adds its part to the hidden state itself.
+    std::vector<char> on_gpu(E, 0);
+    if (gpu_ && g_expert_count_ > 0) {
+        for (int e = 0; e < E; e++) on_gpu[e] = count[e] && g_expert_[(size_t)y.moe_idx * E + e] != nullptr;
+        gpu_routed_experts(l, T, on_gpu);
+    }
     std::vector<int> U;
-    for (int e = 0; e < E; e++) if (count[e]) U.push_back(e);
+    for (int e = 0; e < E; e++)
+        if (count[e] && !on_gpu[e]) U.push_back(e);
+    for (int e = 0; e < E; e++) (on_gpu[e] ? rs_.gpu_expert_runs : rs_.cpu_expert_runs) += count[e];
 
     // 3. process experts in groups that fit the store; prefetch the next group while
     //    this one computes
-    const int cap = store_->capacity();
+    const int cap = std::max(1, store_->capacity());
     const int G = (int)U.size() <= cap ? (int)U.size() : std::max(1, cap / 2);
     const size_t rbh = row_bytes(expert_t_, Hd), rbi = row_bytes(expert_t_, MI);
     auto keys_of = [&](int g0) {
@@ -630,7 +696,7 @@ void Model::moe(int l, int T) {
     };
     std::vector<int> cur = keys_of(0);
     std::vector<const uint8_t*> blk(E, nullptr);
-    {
+    if (!U.empty()) {
         ELSERV_TIMED("op.moe.fetch", 0);  // stream mode: waiting for expert reads lands here
         store_->request(cur.data(), (int)cur.size());
     }
@@ -644,9 +710,11 @@ void Model::moe(int l, int T) {
                 store_->request(nxt.data(), (int)nxt.size());
             }
         }
-        // phase 1: h = silu(gate x) * (up x), tasks over (expert, row chunk)
-        const int rch = std::max(8, MI / 4);
-        const int per_e = (MI + rch - 1) / rch;
+        // phase 1: h = silu(gate x) * (up x), tasks over (expert, row chunk). Enough tasks
+        // to keep every thread busy when only a few experts run here (the rest on a GPU).
+        const int ne = g1 - g0, nt = pool_->active();
+        const int per_e = std::clamp((4 * nt + ne - 1) / ne, 4, std::max(4, MI / 16));
+        const int rch = (MI + per_e - 1) / per_e;
         {
         ELSERV_TIMED("op.moe.gate_up", (double)(g1 - g0) * expert_gu_bytes_);
         pool_->run((g1 - g0) * per_e, [&](int task, int) {
@@ -674,13 +742,13 @@ void Model::moe(int l, int T) {
         const int a0 = first[U[g0]], a1 = first[U[g1 - 1] + 1];
         if (q) {
             ELSERV_TIMED("op.moe.act_quant", 0);
-            pool_->run(a1 - a0, [&](int i, int) {
-                quantize_q8a(&eh_[(size_t)(a0 + i) * MI], &ehq_[(size_t)(a0 + i) * (MI / QK)], MI);
-            });
+            auto qa = [&](int i, int) { quantize_q8a(&eh_[(size_t)(a0 + i) * MI], &ehq_[(size_t)(a0 + i) * (MI / QK)], MI); };
+            if (a1 - a0 <= 32) for (int i = 0; i < a1 - a0; i++) qa(i, 0);  // microseconds: not worth a pool job
+            else pool_->run(a1 - a0, qa);
         }
         // phase 2: y = down h, tasks over (expert, row chunk of hidden)
-        const int dch = std::max(16, Hd / 8);
-        const int per_d = (Hd + dch - 1) / dch;
+        const int per_d = std::clamp((4 * nt + ne - 1) / ne, 8, Hd / 16);
+        const int dch = (Hd + per_d - 1) / per_d;
         {
         ELSERV_TIMED("op.moe.down", (double)(g1 - g0) * (expert_bytes_ - expert_gu_bytes_));
         pool_->run((g1 - g0) * per_d, [&](int task, int) {
@@ -706,15 +774,13 @@ void Model::moe(int l, int T) {
         float* o = mlp_out_.data() + (size_t)t * Hd;
         memset(o, 0, Hd * 4);
         for (int k = 0; k < K; k++) {
+            if (on_gpu[ridx_[(size_t)t * K + k]]) continue;
             const float w = rw_[(size_t)t * K + k];
             const float* yv = &ey_[(size_t)a_of[(size_t)t * K + k] * Hd];
             for (int i = 0; i < Hd; i++) o[i] += yv[i] * w;
         }
     });
     }
-    // shared expert on the same normalised input, added after the routed sum
-    ELSERV_TIMED("op.moe.shared", y.sh_gate.bytes() + y.sh_up.bytes() + y.sh_down.bytes());
-    dense_mlp(y.sh_gate, y.sh_up, y.sh_down, T, mlp_out_.data(), true);
 }
 
 // ------------------------------------------------------------------ forward
@@ -723,6 +789,7 @@ void Model::forward(const int* tokens, int n, int pos, float* logits, bool all_l
     const Config& g = cfg_;
     const int Hd = g.hidden;
     if (pos + n > opt_.ctx) die("context full: %d + %d > %d (raise --ctx)", pos, n, opt_.ctx);
+    if (gpu_) return forward_gpu(tokens, n, pos, logits, all_logits);
     const bool lookahead = opt_.prefetch_depth > 0;
     for (int c0 = 0; c0 < n; c0 += Tmax_) {
         const int T = std::min(Tmax_, n - c0);
