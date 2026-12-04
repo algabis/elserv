@@ -1,0 +1,100 @@
+{
+  "title": "MiniCPM5-15B-A2.5B, CPU only: elserv vs llama.cpp (laptop)",
+  "notes": "Same weights family at the same size: elserv q4_0 experts + q8_0 trunk (9.18 GB, converted locally from the bf16 checkpoint) vs the official Q4_K_M GGUF (9.12 GB). llama.cpp b12992 official CPU build. GPU unused by both. Context 4096 for both unless the row says default.",
+  "n_predict": 128,
+  "timeout": 1800,
+  "prompts": {
+    "short": "prompt_short.txt",
+    "long": "prompt_long.txt"
+  },
+  "engines": [
+    {
+      "name": "elserv (tuned, ctx 4096)",
+      "parser": "elserv",
+      "cmd": [
+        "build/elserv.exe",
+        "-m",
+        "D:/models/elserv/minicpm5-q4e-q8t.mc5",
+        "--raw",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "--ctx",
+        "4096",
+        "--diag-json",
+        "{diag}"
+      ]
+    },
+    {
+      "name": "elserv (zero-config default)",
+      "parser": "elserv",
+      "cmd": [
+        "build/elserv.exe",
+        "-m",
+        "D:/models/elserv/minicpm5-q4e-q8t.mc5",
+        "--raw",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "--diag-json",
+        "{diag}"
+      ]
+    },
+    {
+      "name": "llama.cpp (default threads)",
+      "parser": "llama",
+      "cmd": [
+        "D:/tools/llama.cpp/b12992/cpu/llama-completion.exe",
+        "-m",
+        "D:/models/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "-no-cnv",
+        "--no-display-prompt",
+        "-c",
+        "4096",
+        "-ngl",
+        "0"
+      ]
+    },
+    {
+      "name": "llama.cpp (-t 6 -tb 16)",
+      "parser": "llama",
+      "cmd": [
+        "D:/tools/llama.cpp/b12992/cpu/llama-completion.exe",
+        "-m",
+        "D:/models/gguf/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "-no-cnv",
+        "--no-display-prompt",
+        "-c",
+        "4096",
+        "-ngl",
+        "0",
+        "-t",
+        "6",
+        "-tb",
+        "16"
+      ]
+    }
+  ]
+}
