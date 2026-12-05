@@ -61,6 +61,13 @@ void attention(const float*, int, int, int, const uint16_t*, const uint16_t*, in
                float*, void*) { none(); }
 void weighted_sum(const float*, int, const float*, const int*, int, int, float*, bool) { none(); }
 void moe_route(const float*, const float*, int, int, int, int, int, bool, float, int*, float*, const RoutePublish*) { none(); }
+void moe_route_softmax(const float*, int, int, int, int, int*, float*, const RoutePublish*) { none(); }
+void norm_rope_kv(float*, int, int, int, float*, const float*, int, int, int, int, const float*, const float*, float, int,
+                  int, const float*, const float*, uint16_t*, uint16_t*, int, int) { none(); }
+void conv_silu(const float*, int, int, int, int, const float*, float*, float*) { none(); }
+void gated_delta(const float*, int, int, int, int, int, const float*, int, const float*, const float*, const float*, float,
+                 float*, int, float*, void*) { none(); }
+void add_gated(float*, const float*, const float*, int, int, int) { none(); }
 void wait_combine_add(const uint32_t*, uint32_t, const uint32_t*, const float*, float*, int, int, const float*,
                       const float*, const int*, int, const void* const*, int) { none(); }
 void moe_experts(DType, const void* const*, int, const int*, const float*, int, int, const float*, const void*, int,

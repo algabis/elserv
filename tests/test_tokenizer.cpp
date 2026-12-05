@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
         std::string back;
         for (size_t i = 0; i < ids.size(); i++) { printf("%s%d", i ? " " : "", ids[i]); back += tk.decode(ids[i]); }
         printf("\n");
-        if (back != s) roundtrip_bad++;
+        if (back != tk.normalize(s)) roundtrip_bad++;  // decoding gives the normalised text
     }
     if (roundtrip_bad) fprintf(stderr, "decode round-trip failed on %d lines\n", roundtrip_bad);
     return roundtrip_bad ? 1 : 0;

@@ -472,6 +472,149 @@ __global__ void k_weighted_sum(const float* __restrict__ y, int ldy, const float
 unsigned nblk(size_t n, int b) { return (unsigned)((n + b - 1) / b); }
 
 // One block per token, one thread per expert (E <= 1024).
+// ---- Qwen3.5-style blocks: per-head q/k RMSNorm with partial rotary, causal conv, Gated DeltaNet
+
+// grid (T, nh + kvh), D threads. Per head: optional RMSNorm over D (weights qn / kn), then
+// rotate-half RoPE over the first `rot` dims; q in place, k (and v) appended to the f16 cache.
+// cs/sn: T x rot/2. q at qg + t*qw + h*qstride; k, v at k/v + t*ldk + kh*D.
+__global__ void k_norm_rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, int ldk, int kvh, int D,
+                               int rot, const float* qn, const float* kn, float eps, int pos, const float* cs,
+                               const float* sn, __half* kc, __half* vc, int layer, int ctx, const StepParams* dp) {
+    extern __shared__ float xs[];  // D
+    __shared__ float part[32];
+    if (dp) pos = dp->pos;
+    const int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x, half = rot / 2;
+    const bool isk = hh >= nh;
+    const int kh = hh - nh;
+    float* p = isk ? k + (size_t)t * ldk + (size_t)kh * D : qg + (size_t)t * qw + (size_t)hh * qstride;
+    const float* nw = isk ? kn : qn;
+    float x = p[i];
+    if (nw) {
+        float s = warp_sum(x * x);
+        if ((i & 31) == 0) part[i >> 5] = s;
+        __syncthreads();
+        if (i < 32) {
+            float a = i < (blockDim.x >> 5) ? part[i] : 0.f;
+            a = warp_sum(a);
+            if (i == 0) part[0] = a;
+        }
+        __syncthreads();
+        x = nw[i] * (x * rsqrtf(part[0] / D + eps));
+    }
+    xs[i] = x;
+    __syncthreads();
+    float r = x;
+    if (i < rot) {
+        const int j = i < half ? i : i - half;
+        const float c = cs[t * half + j], s = sn[t * half + j];
+        r = i < half ? x * c - xs[i + half] * s : x * c + xs[i - half] * s;
+    }
+    p[i] = r;
+    if (isk) {
+        const size_t off = (((size_t)layer * kvh + kh) * ctx + (pos + t)) * D;
+        kc[off + i] = __float2half_rn(r);
+        vc[off + i] = __float2half_rn(v[(size_t)t * ldk + (size_t)kh * D + i]);
+    }
+}
+
+// Depthwise causal conv (kernel KC) + SiLU, one thread per channel, T tokens in order.
+// state: per channel the last KC-1 inputs (updated). in: T rows of ldin; out: T rows of C.
+__global__ void k_conv_silu(const float* __restrict__ in, int ldin, int C, int T, int KC, const float* __restrict__ w,
+                            float* __restrict__ state, float* __restrict__ out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float win[16];  // KC <= 16
+    for (int j = 0; j < KC - 1; j++) win[j] = state[(size_t)c * (KC - 1) + j];
+    float wc[16];
+    for (int j = 0; j < KC; j++) wc[j] = w[(size_t)c * KC + j];
+    for (int t = 0; t < T; t++) {
+        win[KC - 1] = in[(size_t)t * ldin + c];
+        float s = 0.f;
+        for (int j = 0; j < KC; j++) s += wc[j] * win[j];
+        out[(size_t)t * C + c] = s / (1.f + expf(-s));
+        for (int j = 0; j < KC - 1; j++) win[j] = win[j + 1];
+    }
+    for (int j = 0; j < KC - 1; j++) state[(size_t)c * (KC - 1) + j] = win[j];
+}
+
+__device__ __forceinline__ float block_sum(float v, float* part) {  // all threads get the sum
+    v = warp_sum(v);
+    __syncthreads();  // part may still be read from a previous call
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float a = 0.f;
+    for (int i = 0; i < (int)(blockDim.x >> 5); i++) a += part[i];  // fixed order
+    return a;
+}
+
+// Gated delta rule, one block per value head (DV threads, one value column each; the head's
+// DK x DV state lives in registers, column j in thread j). Per token, as the reference:
+//   q, k = l2norm(q), l2norm(k); q /= sqrt(DK); beta = sigmoid(b); decay = exp(A softplus(a + dt))
+//   S *= decay; d = (v - S^T k) beta; S += k d^T; o = S^T q
+// then the gated RMSNorm o = w * norm(o) * silu(z), optional 8-bit copy for the out matvec.
+template <int DK>
+__global__ void k_gated_delta(const float* __restrict__ cv, int ldc, int nk, int nv, const float* __restrict__ zab,
+                              int ldz, const float* __restrict__ A, const float* __restrict__ dtb,
+                              const float* __restrict__ nw, float eps, float* __restrict__ S, int T,
+                              float* __restrict__ out, BQ8* __restrict__ q) {
+    __shared__ float qs[DK], ks[DK], part[32];
+    const int hv = blockIdx.x, j = threadIdx.x, DV = blockDim.x, kh = hv / (nv / nk);
+    float s[DK];
+    float* Sh = S + (size_t)hv * DK * DV;
+#pragma unroll
+    for (int i = 0; i < DK; i++) s[i] = Sh[(size_t)i * DV + j];
+    for (int t = 0; t < T; t++) {
+        const float* row = cv + (size_t)t * ldc;
+        float qq = 0.f, kk = 0.f;
+        for (int i = j; i < DK; i += DV) {
+            const float a = row[(size_t)kh * DK + i], b = row[(size_t)nk * DK + (size_t)kh * DK + i];
+            qs[i] = a;
+            ks[i] = b;
+            qq += a * a;
+            kk += b * b;
+        }
+        qq = block_sum(qq, part);
+        kk = block_sum(kk, part);
+        const float rq = rsqrtf(qq + 1e-6f) * rsqrtf((float)DK), rk = rsqrtf(kk + 1e-6f);
+        const float* z = zab + (size_t)t * ldz;
+        const float beta = 1.f / (1.f + expf(-z[(size_t)nv * DV + hv]));
+        const float x = z[(size_t)nv * DV + nv + hv] + dtb[hv];
+        const float decay = expf(A[hv] * (x > 20.f ? x : log1pf(expf(x))));
+        const float vj = row[(size_t)2 * nk * DK + (size_t)hv * DV + j];
+        float kv = 0.f;
+#pragma unroll
+        for (int i = 0; i < DK; i++) {
+            s[i] *= decay;
+            kv += s[i] * (ks[i] * rk);
+        }
+        const float d = (vj - kv) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int i = 0; i < DK; i++) {
+            s[i] += (ks[i] * rk) * d;
+            o += s[i] * (qs[i] * rq);
+        }
+        const float ss = block_sum(o * o, part);
+        const float zz = z[(size_t)hv * DV + j];
+        const float y = nw[j] * (o * rsqrtf(ss / DV + eps)) * (zz / (1.f + expf(-zz)));
+        float* orow = out + (size_t)t * nv * DV;
+        orow[(size_t)hv * DV + j] = y;
+        if (q) quant_warp(y, q + ((size_t)t * nv * DV + (size_t)hv * DV + j) / 32, j & 31);
+        __syncthreads();  // qs/ks reused by the next token
+    }
+#pragma unroll
+    for (int i = 0; i < DK; i++) Sh[(size_t)i * DV + j] = s[i];
+}
+
+// y[t][i] += sigmoid(g[t*ldg]) * x[t][i]
+__global__ void k_add_gated(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ g, int ldg,
+                            int n) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = 1.f / (1.f + expf(-g[(size_t)t * ldg]));
+    y[(size_t)t * n + i] += a * x[(size_t)t * n + i];
+}
+
 struct RoutePub {  // where k_moe_route also writes for the host (host-mapped), or flag == nullptr
     int* ids = nullptr;
     float* w = nullptr;
@@ -483,9 +626,11 @@ struct RoutePub {  // where k_moe_route also writes for the host (host-mapped), 
     uint32_t v = 0;
 };
 
-__global__ void k_moe_route(const float* __restrict__ logits, const float* __restrict__ bias, int E, int K, int n_group,
-                            int topk_group, int norm, float scale, int* __restrict__ ids, float* __restrict__ w,
-                            RoutePub pub, const StepParams* dp) {
+// softmax: score = logit (no bias), weights softmax over the K chosen (= the full softmax
+// renormalised over them); else score = sigmoid(logit), selection by score + bias.
+__global__ void k_moe_route(const float* __restrict__ logits, int ld, int softmax, const float* __restrict__ bias, int E,
+                            int K, int n_group, int topk_group, int norm, float scale, int* __restrict__ ids,
+                            float* __restrict__ w, RoutePub pub, const StepParams* dp) {
     extern __shared__ float sh[];
     float* s = sh;           // E: sigmoid
     float* choice = sh + E;  // E: selection score
@@ -496,9 +641,10 @@ __global__ void k_moe_route(const float* __restrict__ logits, const float* __res
     const int t = blockIdx.x, e = threadIdx.x;
     if (e < 1024) taken[e] = 0;
     if (e < E) {
-        const float v = 1.0f / (1.0f + expf(-logits[(size_t)t * E + e]));
+        const float l = logits[(size_t)t * ld + e];
+        const float v = softmax ? l : 1.0f / (1.0f + expf(-l));
         s[e] = v;
-        choice[e] = v + bias[e];
+        choice[e] = softmax ? v : v + bias[e];
     }
     __syncthreads();
     if (n_group > 1 && e == 0) {  // few groups: serial, same order as the CPU
@@ -553,11 +699,14 @@ __global__ void k_moe_route(const float* __restrict__ logits, const float* __res
             while (j >= 0 && sel[j] > x) { sel[j + 1] = sel[j]; j--; }
             sel[j + 1] = x;
         }
+        float mx = -INFINITY;
+        if (softmax)
+            for (int k = 0; k < K; k++) mx = fmaxf(mx, s[sel[k]]);
         float sum = 0.f;
-        for (int k = 0; k < K; k++) sum += s[sel[k]];
+        for (int k = 0; k < K; k++) sum += softmax ? expf(s[sel[k]] - mx) : s[sel[k]];
         for (int k = 0; k < K; k++) {
-            float v = s[sel[k]];
-            if (norm) v /= (sum + 1e-20f);
+            float v = softmax ? expf(s[sel[k]] - mx) : s[sel[k]];
+            if (softmax || norm) v /= (sum + (softmax ? 0.f : 1e-20f));
             ids[(size_t)t * K + k] = sel[k];
             w[(size_t)t * K + k] = v * scale;
             if (pub.flag) {
@@ -1044,6 +1193,43 @@ void rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, i
     CKL();
 }
 
+void norm_rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, int ldk, int kvh, int D, int rot,
+                  const float* qn, const float* kn, float eps, int T, int pos, const float* cs, const float* sn,
+                  uint16_t* kc, uint16_t* vc, int layer, int ctx) {
+    if (D % 32 || D > 1024 || rot > D || rot % 2) die("gpu norm_rope_kv: head_dim %d, rotary %d unsupported", D, rot);
+    Prof pr("norm_rope_kv", 0);
+    k_norm_rope_kv<<<dim3(T, nh + kvh), D, D * sizeof(float), g_stream>>>(qg, qw, qstride, nh, k, v, ldk, kvh, D, rot,
+                                                                         qn, kn, eps, pos, cs, sn, (__half*)kc,
+                                                                         (__half*)vc, layer, ctx, dpm());
+    CKL();
+}
+
+void conv_silu(const float* in, int ldin, int C, int T, int KC, const float* w, float* state, float* out) {
+    if (KC < 1 || KC > 16) die("gpu conv_silu: kernel %d unsupported", KC);
+    Prof pr("conv", (double)C * KC * 4);
+    k_conv_silu<<<nblk(C, 128), 128, 0, g_stream>>>(in, ldin, C, T, KC, w, state, out);
+    CKL();
+}
+
+void gated_delta(const float* cv, int ldc, int nk, int nv, int dk, int dv, const float* zab, int ldz, const float* A,
+                 const float* dtb, const float* nw, float eps, float* S, int T, float* out, void* q) {
+    if (dv % 32 || dv > 1024 || nv % nk) die("gpu gated_delta: %d/%d heads of %d/%d unsupported", nk, nv, dk, dv);
+    Prof pr("gated_delta", (double)nv * dk * dv * 8);
+    switch (dk) {
+        case 32: k_gated_delta<32><<<nv, dv, 0, g_stream>>>(cv, ldc, nk, nv, zab, ldz, A, dtb, nw, eps, S, T, out, (BQ8*)q); break;
+        case 64: k_gated_delta<64><<<nv, dv, 0, g_stream>>>(cv, ldc, nk, nv, zab, ldz, A, dtb, nw, eps, S, T, out, (BQ8*)q); break;
+        case 128: k_gated_delta<128><<<nv, dv, 0, g_stream>>>(cv, ldc, nk, nv, zab, ldz, A, dtb, nw, eps, S, T, out, (BQ8*)q); break;
+        default: die("gpu gated_delta: key head dim %d not implemented (32, 64, 128)", dk);
+    }
+    CKL();
+}
+
+void add_gated(float* y, const float* x, const float* g, int ldg, int T, int n) {
+    Prof pr("add_gated", 0);
+    k_add_gated<<<dim3(nblk(n, 256), T), 256, 0, g_stream>>>(y, x, g, ldg, n);
+    CKL();
+}
+
 void attention(const float* qg, int qw, int qstride, int gate_off, const uint16_t* kc, const uint16_t* vc, int layer,
                int ctx, int nh, int kvh, int D, int T, int pos, float* out, void* q) {
     Prof pr("attention", (double)T * kvh * (pos + (T + 1) / 2.0) * D * 4);
@@ -1114,8 +1300,20 @@ void reserve_scratch(size_t act_values, int heads, int head_dim) {
         g_attn_part_n = na;
     }
 }
+static void route_launch(const float* logits, int ld, int softmax, const float* bias, int T, int E, int K, int n_group,
+                         int topk_group, bool norm, float scale, int* ids, float* w, const RoutePublish* pub);
+
 void moe_route(const float* logits, const float* bias, int T, int E, int K, int n_group, int topk_group, bool norm,
                float scale, int* ids, float* w, const RoutePublish* pub) {
+    route_launch(logits, E, 0, bias, T, E, K, n_group, topk_group, norm, scale, ids, w, pub);
+}
+
+void moe_route_softmax(const float* logits, int ld, int T, int E, int K, int* ids, float* w, const RoutePublish* pub) {
+    route_launch(logits, ld, 1, nullptr, T, E, K, 1, 1, true, 1.f, ids, w, pub);
+}
+
+static void route_launch(const float* logits, int ld, int softmax, const float* bias, int T, int E, int K, int n_group,
+                         int topk_group, bool norm, float scale, int* ids, float* w, const RoutePublish* pub) {
     if (E > 1024 || K > 64 || n_group > 64) die("gpu moe_route: %d experts, top %d, %d groups unsupported", E, K, n_group);
     Prof pr("moe_route", 0);
     const int th = std::max(128, (E + 31) / 32 * 32);
@@ -1131,8 +1329,8 @@ void moe_route(const float* logits, const float* bias, int T, int E, int K, int 
         p.v = pub->v;
         p.count = g_route_count;
     }
-    k_moe_route<<<T, th, 2 * E * sizeof(float), g_stream>>>(logits, bias, E, K, n_group, topk_group, norm ? 1 : 0, scale,
-                                                         ids, w, p, dpm());
+    k_moe_route<<<T, th, 2 * E * sizeof(float), g_stream>>>(logits, ld, softmax, bias, E, K, n_group, topk_group,
+                                                         norm ? 1 : 0, scale, ids, w, p, dpm());
     CKL();
 }
 

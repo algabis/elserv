@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Tokenizer parity: train a byte-level BPE with MiniCPM5's exact pre-tokenizer using the
-Hugging Face `tokenizers` library, then check the C++ tokenizer produces identical ids.
+"""Tokenizer parity: train a byte-level BPE with a supported model's exact pre-tokenizer
+(MiniCPM5's, or with --qwen Qwen3.5/3.6's, NFC normaliser included) using the Hugging Face
+`tokenizers` library, then check the C++ tokenizer produces identical ids.
 
-    python3 tests/tokenizer_parity.py build/test_tokenizer [tokenizer.json]
+    python3 tests/tokenizer_parity.py build/test_tokenizer [--qwen] [tokenizer.json]
 If a real tokenizer.json is given it is tested instead of the trained one.
 """
 import glob, json, os, random, subprocess, sys, tempfile
-from tokenizers import Tokenizer, models, pre_tokenizers, decoders, trainers, Regex
+from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, decoders, trainers, Regex
 
-bin_, real = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
+args = [a for a in sys.argv[1:] if a != "--qwen"]
+qwen = "--qwen" in sys.argv
+bin_, real = args[0], (args[1] if len(args) > 1 else None)
 if not os.path.exists(bin_) and os.path.exists(bin_ + ".exe"):
     bin_ += ".exe"  # Windows
 bin_ = os.path.abspath(bin_)  # Windows cannot launch "dir/prog" with a forward slash
 MAIN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*"
+        r"|\s*[\r\n]+|\s+(?!\S)|\s+")
+QWEN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
         r"|\s*[\r\n]+|\s+(?!\S)|\s+")
 
 samples = [
@@ -25,6 +30,9 @@ samples = [
     "a<think>b</think>c<s></s>", "   \n   \n\t\t  x", "x y z　w", "!!!???...,,,;;;", " !x !!", "\n\n\nabc",
     "مرحباً", "the year ⅫⅢ and ½ ¾ ²", "ＡＢＣ　ｄｅｆ", "\r\r\n\n\r", "' 's 'S 're 'RE 'll", "a'b c'd",
     "", " ", "\n", "x", "🤖", "​ zero​width",
+    # combining marks and text not in NFC (decomposed accents, Hangul jamo, Devanagari)
+    "café naïve Ångström", "각 가", "हिन्दी नमस्ते", "à́̂b",
+    "́leading mark", "x ̈y", "Ω Ω K Å", "ﬁ ﬂ",
 ]
 random.seed(0)
 alphabet = "abcXYZ 019٣中😀'\n\r\t.,!-_é ſ"
@@ -39,11 +47,18 @@ else:
         corpus.append(open(f, encoding="utf-8", errors="ignore").read())
     corpus += samples * 3
     tk = Tokenizer(models.BPE())
-    tk.pre_tokenizer = pre_tokenizers.Sequence([
-        pre_tokenizers.Split(Regex(r"\p{N}{1,3}"), behavior="isolated"),
-        pre_tokenizers.Split(Regex(MAIN), behavior="isolated"),
-        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-    ])
+    if qwen:
+        tk.normalizer = normalizers.NFC()
+        tk.pre_tokenizer = pre_tokenizers.Sequence([
+            pre_tokenizers.Split(Regex(QWEN), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ])
+    else:
+        tk.pre_tokenizer = pre_tokenizers.Sequence([
+            pre_tokenizers.Split(Regex(r"\p{N}{1,3}"), behavior="isolated"),
+            pre_tokenizers.Split(Regex(MAIN), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ])
     tk.decoder = decoders.ByteLevel()
     special = ["<s>", "</s>", "<tool_call>", "</tool_call>", "<think>", "</think>", "<|im_start|>", "<|im_end|>"]
     tr = trainers.BpeTrainer(vocab_size=6000, special_tokens=special,
@@ -65,5 +80,6 @@ for s, got in zip(samples, out):
         bad += 1
         if bad <= 8:
             print("MISMATCH", repr(s)[:80], "\n  want", want[:20], "\n  got ", got[:20])
-print(f"{'PASS' if bad == 0 else 'FAIL'} tokenizer parity: {len(samples) - bad}/{len(samples)} strings identical")
+kind = "given tokenizer.json" if real else ("Qwen3.5 pre-tokenizer + NFC" if qwen else "MiniCPM5 pre-tokenizer")
+print(f"{'PASS' if bad == 0 else 'FAIL'} tokenizer parity ({kind}): {len(samples) - bad}/{len(samples)} strings identical")
 sys.exit(1 if bad else 0)

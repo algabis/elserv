@@ -2,8 +2,15 @@
 #include "tokenizer.h"
 #include <algorithm>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include "json.h"
 #include "unicode_tables.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#pragma comment(lib, "normaliz.lib")
+#endif
 
 namespace elserv {
 
@@ -25,6 +32,7 @@ static bool is_N(uint32_t c) {
     if (c < 128) return c >= '0' && c <= '9';
     return in_table(uni::kNumber, uni::kNumberN, c);
 }
+static bool is_M(uint32_t c) { return c >= 0x300 && in_table(uni::kMark, uni::kMarkN, c); }
 static bool is_WS(uint32_t c) {  // Unicode White_Space, as Oniguruma's \s
     return (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
            c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
@@ -83,6 +91,40 @@ static const char* kDigitPat = "\\p{N}{1,3}";
 static const char* kMainPat =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+static const char* kQwenPat =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|"
+    "\\s+(?!\\S)|\\s+";
+
+static std::string nfc(const std::string& s) {
+    bool simple = true;  // nothing at or above U+0300: already NFC
+    for (unsigned char b : s)
+        if (b >= 0xCC) { simple = false; break; }  // lead bytes of U+0300 and up
+    if (simple) return s;
+#ifdef _WIN32
+    const int wn = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(wn, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], wn);
+    int n = NormalizeString(NormalizationC, w.data(), wn, nullptr, 0);
+    if (n <= 0) return s;
+    std::wstring o(n, 0);
+    n = NormalizeString(NormalizationC, w.data(), wn, &o[0], n);
+    if (n <= 0) return s;
+    o.resize(n);
+    const int bn = WideCharToMultiByte(CP_UTF8, 0, o.data(), n, nullptr, 0, nullptr, nullptr);
+    std::string r(bn, 0);
+    WideCharToMultiByte(CP_UTF8, 0, o.data(), n, &r[0], bn, nullptr, nullptr);
+    return r;
+#else
+    static bool warned = false;
+    if (!warned) {
+        warned = true;
+        fprintf(stderr, "tokenizer: NFC normalisation is not implemented on this platform; non-NFC input may "
+                        "tokenize differently from Hugging Face\n");
+    }
+    return s;
+#endif
+}
+
 void Tokenizer::load_json(const std::string& text) {
     Json j = Json::parse(text.data(), text.size());
     const Json& model = j["model"];
@@ -91,23 +133,34 @@ void Tokenizer::load_json(const std::string& text) {
 
     // Validate the pre-tokenizer: exactly the sequence this file implements.
     const Json& pt = j["pre_tokenizer"];
-    bool ok = pt.type == Json::Obj && pt["type"].str() == "Sequence" && pt["pretokenizers"].size() == 3;
-    if (ok) {
+    auto pat = [](const Json& x) -> std::string {
+        const Json* p = x.get("pattern");
+        if (!p) return "";
+        const Json* r = p->get("Regex");
+        if (!r) r = p->get("String");
+        return r ? r->str() : "";
+    };
+    const Json* norm = j.get("normalizer");
+    const std::string ntype = norm && norm->type == Json::Obj ? (*norm)["type"].str() : "";
+    bool ok = pt.type == Json::Obj && pt["type"].str() == "Sequence";
+    if (ok && pt["pretokenizers"].size() == 3) {  // MiniCPM5
         const Json& s = pt["pretokenizers"];
-        auto pat = [](const Json& x) -> std::string {
-            const Json* p = x.get("pattern");
-            if (!p) return "";
-            const Json* r = p->get("Regex");
-            if (!r) r = p->get("String");
-            return r ? r->str() : "";
-        };
-        ok = s[0]["type"].str() == "Split" && pat(s[0]) == kDigitPat && s[0]["behavior"].str() == "Isolated" &&
-             s[1]["type"].str() == "Split" && pat(s[1]) == kMainPat && s[1]["behavior"].str() == "Isolated" &&
-             s[2]["type"].str() == "ByteLevel" && !s[2]["add_prefix_space"].boolean();
-    }
+        ok = ntype.empty() && s[0]["type"].str() == "Split" && pat(s[0]) == kDigitPat &&
+             s[0]["behavior"].str() == "Isolated" && s[1]["type"].str() == "Split" && pat(s[1]) == kMainPat &&
+             s[1]["behavior"].str() == "Isolated" && s[2]["type"].str() == "ByteLevel" &&
+             !s[2]["add_prefix_space"].boolean();
+        pre_ = Pre::MiniCPM5;
+    } else if (ok && pt["pretokenizers"].size() == 2) {  // Qwen3.5 / 3.6
+        const Json& s = pt["pretokenizers"];
+        ok = (ntype.empty() || ntype == "NFC") && s[0]["type"].str() == "Split" && pat(s[0]) == kQwenPat &&
+             s[0]["behavior"].str() == "Isolated" && s[1]["type"].str() == "ByteLevel" &&
+             !s[1]["add_prefix_space"].boolean();
+        pre_ = Pre::Qwen35;
+        nfc_ = ntype == "NFC";
+    } else ok = false;
     if (!ok && !getenv("ELSERV_TOKENIZER_UNCHECKED"))
-        die("tokenizer: pre_tokenizer differs from MiniCPM5's; refusing to tokenize it approximately "
-            "(set ELSERV_TOKENIZER_UNCHECKED=1 to override)");
+        die("tokenizer: pre_tokenizer or normalizer is not one this build knows (MiniCPM5, Qwen3.5); refusing "
+            "to tokenize it approximately (set ELSERV_TOKENIZER_UNCHECKED=1 to override)");
 
     const Json& vocab = model["vocab"];
     int maxid = -1;
@@ -170,6 +223,8 @@ void Tokenizer::load_json(const std::string& text) {
         return x.content.size() > y.content.size();
     });
 }
+
+std::string Tokenizer::normalize(const std::string& text) const { return nfc_ ? nfc(text) : text; }
 
 int Tokenizer::id_of(const std::string& tok) const {
     auto it = tok_to_id_.find(tok);
@@ -236,11 +291,66 @@ static size_t match_main(const std::vector<CP>& c, size_t i, size_t n) {
     return i + 1;  // unreachable for well-formed input; never stall
 }
 
+// Qwen3.5's pattern: as match_main, with marks counted with letters and digits one at a time.
+static size_t match_qwen(const std::vector<CP>& c, size_t i, size_t n) {
+    const uint32_t ch = c[i].c;
+    if (ch == '\'' && i + 1 < n) {
+        uint32_t a = c[i + 1].c;
+        uint32_t la = a < 128 ? (a | 32) : a;
+        if (la == 's' || la == 't' || la == 'm' || la == 'd' || a == 0x17F) return i + 2;
+        if (i + 2 < n) {
+            uint32_t b = c[i + 2].c, lb = b < 128 ? (b | 32) : b;
+            if ((la == 'r' && lb == 'e') || (la == 'v' && lb == 'e') || (la == 'l' && lb == 'l')) return i + 3;
+        }
+    }
+    auto LM = [](uint32_t x) { return is_L(x) || is_M(x); };
+    // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    {
+        size_t j = i;
+        if (!is_L(ch) && !is_N(ch) && !is_CRLF(ch) && i + 1 < n && LM(c[i + 1].c)) j = i + 1;
+        if (LM(c[j].c)) {
+            while (j < n && LM(c[j].c)) j++;
+            return j;
+        }
+    }
+    if (is_N(ch)) return i + 1;  // \p{N}
+    // ' ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*'
+    auto sym = [&](uint32_t x) { return !is_WS(x) && !LM(x) && !is_N(x); };
+    {
+        size_t j = i;
+        if (ch == ' ' && i + 1 < n && sym(c[i + 1].c)) j = i + 1;
+        if (sym(c[j].c)) {
+            while (j < n && sym(c[j].c)) j++;
+            while (j < n && is_CRLF(c[j].c)) j++;
+            return j;
+        }
+    }
+    size_t w = i;
+    while (w < n && is_WS(c[w].c)) w++;
+    if (w > i) {
+        for (size_t m = w; m > i; m--)
+            if (is_CRLF(c[m - 1].c)) return m;
+        if (w == n) return w;
+        if (w - 1 > i) return w - 1;
+        return w;
+    }
+    return i + 1;
+}
+
 std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
     std::vector<std::string> out;
     std::vector<CP> cps = utf8_cps(text);
     const size_t n = cps.size();
     auto byte_at = [&](size_t k) { return k < n ? cps[k].off : (uint32_t)text.size(); };
+    if (pre_ == Pre::Qwen35) {
+        size_t k = 0;
+        while (k < n) {
+            size_t e = match_qwen(cps, k, n);
+            out.push_back(text.substr(byte_at(k), byte_at(e) - byte_at(k)));
+            k = e;
+        }
+        return out;
+    }
     // stage 1: \p{N}{1,3}
     std::vector<std::pair<size_t, size_t>> segs;
     size_t s = 0, i = 0;
@@ -309,7 +419,8 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool allow_special) 
     size_t start = 0, i = 0;
     auto flush = [&](size_t end) {
         if (end <= start) return;
-        for (auto& p : pretokenize(text.substr(start, end - start))) bpe(p, out);
+        const std::string seg = text.substr(start, end - start);
+        for (auto& p : pretokenize(nfc_ ? nfc(seg) : seg)) bpe(p, out);
     };
     while (i < text.size()) {
         const Added* hit = nullptr;

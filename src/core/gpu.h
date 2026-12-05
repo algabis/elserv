@@ -115,6 +115,28 @@ void add(float* y, const float* a, const float* b, size_t n);
 void rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, int kvh, int D, int T, int pos,
              const float* cs, const float* sn, uint16_t* kc, uint16_t* vc, int layer, int ctx);
 
+// Per head: optional RMSNorm over D (weights qn for q heads, kn for k heads; nullptr: none),
+// then rotate-half RoPE over the first `rot` dims (cs/sn: T x rot/2); q in place, k and v
+// appended to the f16 cache as rope_kv. k and v rows are ldk apart (e.g. inside a fused q|k|v).
+void norm_rope_kv(float* qg, int qw, int qstride, int nh, float* k, const float* v, int ldk, int kvh, int D, int rot,
+                  const float* qn, const float* kn, float eps, int T, int pos, const float* cs, const float* sn,
+                  uint16_t* kc, uint16_t* vc, int layer, int ctx);
+
+// Depthwise causal convolution with kernel KC, then SiLU, over T tokens in order: channel c of
+// token t is sum_j w[c*KC + j] * x[t - KC + 1 + j]; `state` (C x (KC-1)) holds the inputs
+// before token 0 and is updated. in: T rows of ldin (first C used); out: T rows of C.
+void conv_silu(const float* in, int ldin, int C, int T, int KC, const float* w, float* state, float* out);
+
+// Gated delta rule (Gated DeltaNet linear attention) over T tokens in order, then the gated
+// RMSNorm. cv: T rows of ldc holding q (nk x dk), k (nk x dk), v (nv x dv) after conv_silu;
+// zab: T rows of ldz holding z (nv x dv), b (nv), a (nv). A = -exp(A_log), dtb: per value
+// head. S: nv x dk x dv state, updated. out: T rows of nv*dv; q: its 8-bit copy (or nullptr).
+void gated_delta(const float* cv, int ldc, int nk, int nv, int dk, int dv, const float* zab, int ldz, const float* A,
+                 const float* dtb, const float* nw, float eps, float* S, int T, float* out, void* q = nullptr);
+
+// y[t*n + i] += sigmoid(g[t*ldg]) * x[t*n + i] (a scalar gate per token, e.g. a shared expert's).
+void add_gated(float* y, const float* x, const float* g, int ldg, int T, int n);
+
 // Causal attention for T new tokens at positions pos.. over the f16 cache, GQA
 // (nh query heads, kvh kv heads). Query h of token t at qg + t*qw + h*qstride; if
 // gate_off >= 0 the output is multiplied by sigmoid(qg[... + gate_off + d]). Output:
@@ -146,6 +168,10 @@ struct RoutePublish {
 };
 void moe_route(const float* logits, const float* bias, int T, int E, int K, int n_group, int topk_group, bool norm,
                float scale, int* ids, float* w, const RoutePublish* pub = nullptr);
+// Softmax routing (Qwen, Mixtral style): the K largest logits (row stride ld), ties to the lower
+// id, in ascending id; weights = softmax over the K chosen (the full softmax renormalised).
+void moe_route_softmax(const float* logits, int ld, int T, int E, int K, int* ids, float* w,
+                       const RoutePublish* pub = nullptr);
 
 // Routed experts whose weights are in VRAM, located through a device table: item i is
 // token i/K with expert ids[i] at table[base + ids[i]] (gate|up rows 2*MI x Hd, then down

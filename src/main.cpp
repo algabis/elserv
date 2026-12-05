@@ -171,7 +171,7 @@ struct Session {
         std::string s;
         std::vector<int> pre;
         if (hist.empty()) {
-            pre.push_back(m.cfg().bos);
+            if (m.cfg().bos >= 0) pre.push_back(m.cfg().bos);
             if (!system.empty()) s += "<|im_start|>system\n" + system + "<|im_end|>\n";
         } else {
             // the previous assistant turn ended with <|im_end|> (or was cut off)
@@ -284,7 +284,8 @@ static int argmax(const std::vector<float>& v) {
 // same speed, more cores left for the user.
 static void tune(Model& m, const Tokenizer& tk, Plan& p, bool verbose) {
     if (verbose) fprintf(stderr, "tuning threads on the real model (one time, ~15 s)...\n");
-    std::vector<int> toks{m.cfg().bos};
+    std::vector<int> toks;
+    if (m.cfg().bos >= 0) toks.push_back(m.cfg().bos);
     auto e = tk.encode("The quick brown fox jumps over the lazy dog while a mixture of experts decides "
                        "which small networks should read each token, and the cache keeps the busy ones close.");
     toks.insert(toks.end(), e.begin(), e.end());
@@ -554,7 +555,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (raw) {
-        std::vector<int> t{m.cfg().bos};
+        std::vector<int> t;
+        if (m.cfg().bos >= 0) t.push_back(m.cfg().bos);
         auto e = tk.encode(prompt);
         t.insert(t.end(), e.begin(), e.end());
         S.think = false;
