@@ -300,6 +300,9 @@ static void tune(Model& m, const Tokenizer& tk, Plan& p, bool verbose) {
         return n / (now_s() - t0);
     };
     auto decode = [&](int th, int steps) {
+        // From a fresh prefill each time: models with a recurrent state cannot rewind.
+        m.set_threads(td0, tp0);
+        m.forward(toks.data(), n, 0, logits.data());
         m.set_threads(th, tp0);
         int tok = argmax(logits), pos = n;
         double t0 = 0;

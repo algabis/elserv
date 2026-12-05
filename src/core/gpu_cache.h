@@ -2,7 +2,7 @@
 //
 // VRAM holds a fixed number of expert slots, shared by all layers. Which experts sit there
 // follows what the router actually picks: every use adds to an expert's score, scores halve
-// at a fixed rate (so the cache follows the current prompt), and an expert the CPU had to run
+// every 4 uses per key (so the cache follows the current prompt), and an expert the CPU had to run
 // replaces the lowest-scoring resident one when it scores higher. Measured on MiniCPM5 routing
 // traces: with 69% of experts in VRAM, a fixed set serves 69% of expert work and this policy
 // 97%; with 25%, 25% vs 73%.

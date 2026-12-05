@@ -1,0 +1,116 @@
+{
+  "title": "Qwen3.6-35B-A3B, laptop, CPU + GPU (RTX 5050 Laptop 8 GB)",
+  "n_predict": 128,
+  "prompts": {
+    "short": "prompt_short.txt",
+    "long": "prompt_long.txt"
+  },
+  "engines": [
+    {
+      "name": "elserv CUDA (auto, ctx 4096)",
+      "parser": "elserv",
+      "cmd": [
+        "build/elserv-qwen36.exe",
+        "-m",
+        "D:/models/elserv/qwen36-q4e-q8t.mc5",
+        "--raw",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "--diag-json",
+        "{diag}",
+        "--ctx",
+        "4096"
+      ]
+    },
+    {
+      "name": "elserv CUDA (zero-config default)",
+      "parser": "elserv",
+      "cmd": [
+        "build/elserv-qwen36.exe",
+        "-m",
+        "D:/models/elserv/qwen36-q4e-q8t.mc5",
+        "--raw",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "--diag-json",
+        "{diag}"
+      ]
+    },
+    {
+      "name": "elserv CUDA (trunk on GPU, experts on CPU)",
+      "parser": "elserv",
+      "cmd": [
+        "build/elserv-qwen36.exe",
+        "-m",
+        "D:/models/elserv/qwen36-q4e-q8t.mc5",
+        "--raw",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "--diag-json",
+        "{diag}",
+        "--ctx",
+        "4096",
+        "--gpu-experts",
+        "0"
+      ]
+    },
+    {
+      "name": "llama.cpp CUDA (--fit auto)",
+      "parser": "llama",
+      "cmd": [
+        "D:/tools/llama.cpp/b12992/cuda/llama-completion.exe",
+        "-m",
+        "D:/models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "-no-cnv",
+        "--no-display-prompt",
+        "-c",
+        "4096"
+      ]
+    },
+    {
+      "name": "llama.cpp CUDA (trunk on GPU, experts on CPU)",
+      "parser": "llama",
+      "cmd": [
+        "D:/tools/llama.cpp/b12992/cuda/llama-completion.exe",
+        "-m",
+        "D:/models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+        "-f",
+        "{prompt}",
+        "-n",
+        "{n}",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "-no-cnv",
+        "--no-display-prompt",
+        "-c",
+        "4096",
+        "-ngl",
+        "99",
+        "--cpu-moe"
+      ]
+    }
+  ]
+}

@@ -21,6 +21,7 @@ precisely for the machine it lands on, and run with no flags.
 | model | adapter | status |
 |---|---|---|
 | [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | `minicpm5` | validated on real weights, CPU; Linux and Windows ([results](docs/models/minicpm5.md)) |
+| [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) | `qwen36` | runs on real weights, CPU + CUDA; checked against Transformers on a reference model, quality vs bf16 not yet measured ([notes](docs/models/qwen36.md)) |
 
 Highlights on a 4-vCPU Kaggle CPU with the real weights: bf16 matches the Transformers reference
 on 99.84% of top-1 tokens; 4-bit experts with an 8-bit trunk (9.18 GB) score 93.1% against
@@ -108,8 +109,12 @@ timers cost two clock reads per op, under 0.1% of a decode step.
    same context: **decode 78 / 73 tok/s (short / 947-token prompt) vs llama.cpp `--fit` 57 /
    60** ([results](docs/results/minicpm5-laptop-gpu-cache-2026-12-05.md)). Prefill is still
    ~150 tok/s against llama.cpp's 773 on long prompts.
-   Next: prefill on the GPU in large batches (streaming the non-resident experts over PCIe),
-   MoE models larger than VRAM (Qwen3.6-35B-A3B), then Vulkan and Metal behind `src/core/gpu.h`.
+   A model 2.6× the size of VRAM, Qwen3.6-35B-A3B (20.8 GB): decode **45 / 47 tok/s vs
+   llama.cpp `--fit` 30 / 37** (1.51× / 1.29×), first token 2.7 s after launch vs 23 s; prefill
+   85 vs 245 tok/s ([results](docs/results/qwen36-laptop-gpu-2026-12-05.md)). There each layer
+   waits on the CPU's cache misses, so the next step is a faster CPU path for a few experts per
+   layer. Then prefill on the GPU in large batches (streaming the non-resident experts over
+   PCIe), then Vulkan and Metal behind `src/core/gpu.h`.
 4. **Model-aware compression.** 8-bit trunk, router kept at full precision, routed experts at
    4 bits with expert-balanced calibration, GPTQ-style rounding and a Hadamard rotation, plus
    per-expert bit allocation by usage and sensitivity.

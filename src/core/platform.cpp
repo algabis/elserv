@@ -38,7 +38,7 @@ static std::wstring widen(const std::string& s) {
 }
 
 static HANDLE open_handle(const std::string& path, DWORD flags) {
-    return CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    return CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                        flags, nullptr);
 }
 

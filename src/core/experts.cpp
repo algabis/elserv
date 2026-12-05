@@ -72,6 +72,16 @@ CacheStore::CacheStore(const std::string& path, uint64_t offset, uint64_t stride
     if (!direct_) file_.advise_random();
     size_t want = (size_t)nslots_ * stride_;
     arena_ = (uint8_t*)aligned_malloc(4096, (want + 4095) / 4096 * 4096);
+    // The OS can refuse what the plan saw as free (commit limit, memory taken since): shrink
+    // the cache in steps rather than fail; a smaller cache only costs hit rate.
+    const size_t asked = want;
+    while (!arena_ && nslots_ > 16) {
+        nslots_ = nslots_ * 7 / 8;
+        want = (size_t)nslots_ * stride_;
+        arena_ = (uint8_t*)aligned_malloc(4096, (want + 4095) / 4096 * 4096);
+        if (arena_) fprintf(stderr, "note: could not allocate %s for the expert cache; using %s (%d slots)\n",
+                            human_bytes((double)asked).c_str(), human_bytes((double)want).c_str(), nslots_);
+    }
     if (!arena_) die("cannot allocate %s for the expert cache", human_bytes(want).c_str());
     advise_hugepage(arena_, want);
     key_slot_.assign(nkeys_, -1);

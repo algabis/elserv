@@ -7,7 +7,10 @@
 
 namespace elserv {
 
-static constexpr int kJobs = 32;  // uploads in flight at most (~57 MB of PCIe for 1.8 MB experts)
+// Uploads in flight at most (~230 MB of pinned staging for 1.8 MB experts). Qwen3.6 misses
+// ~190 experts a token at first: with 32 the cache took hundreds of tokens to fill and served
+// 41% of expert work on a short prompt where 128 serves 68%. MiniCPM5 is unchanged.
+static constexpr int kJobs = 128;
 
 GpuExpertCache::GpuExpertCache(int nkeys, const Source& src)
     : nkeys_(nkeys), src_(src), ptr_(nkeys, nullptr), score_(nkeys, 0.f), key_slot_(nkeys, -1), jobs_(kJobs) {
@@ -17,6 +20,9 @@ GpuExpertCache::GpuExpertCache(int nkeys, const Source& src)
         j.after = gpu::event_create();
         j.done = gpu::event_create();
     }
+    // Halve the scores every 4 uses per key: often enough to follow the prompt, rarely enough
+    // that with many experts (10,240 in Qwen3.6) a score is a count and not noise.
+    decay_every_ = std::max<uint64_t>(4096, 4ull * (uint64_t)nkeys);
     thread_ = std::thread([this] { worker(); });
 }
 

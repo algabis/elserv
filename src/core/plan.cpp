@@ -90,16 +90,37 @@ Plan make_plan(const MachineProfile& m, const Footprint& f) {
     const double room = avail - reserve;
     const double scratch = 0.3 * GB;
     const int ctx_options[] = {32768, 16384, 8192, 4096};
+    // With a GPU backend in this build, the trunk, the KV cache and the hottest experts live in
+    // VRAM; the CPU then touches only the rest of the file. mmap'ed pages are the OS page cache
+    // (no commit charge, warm across runs), so if that rest fits, mapping beats a private cache.
+    auto vram_takes = [&](int ctx) -> double {
+        if (m.primary_gpu < 0) return 0;
+        const GpuInfo& g = m.gpus[m.primary_gpu];
+        if (g.api != gpu::api()) return 0;
+        const double vram = (double)(g.vram_free ? g.vram_free : g.vram_total) - 0.6 * GB;
+        const double kv = f.kv_bytes_per_token * ctx, dense = f.dense_bytes_per_token;
+        if (vram <= dense + kv) return 0;
+        const double hot = std::min<double>(f.experts_total, std::floor((vram - dense - kv) / f.expert_bytes));
+        return dense + hot * f.expert_bytes;
+    };
     bool placed = false;
     for (int ctx : ctx_options) {
         if (f.max_ctx > 0 && ctx > f.max_ctx) continue;
-        const double kv = f.kv_bytes_per_token * ctx;
-        if (f.file_bytes + kv + scratch <= room) {
+        const double on_gpu = vram_takes(ctx);
+        const double kv = on_gpu > 0 ? 0 : f.kv_bytes_per_token * ctx;  // the KV cache goes to VRAM too
+        const double host = f.file_bytes - on_gpu;
+        if (host + kv + scratch <= room) {
             p.mode = "mmap";
             p.ctx = ctx;
-            p.reasons.push_back(fmt("whole model in RAM: %s file + %s KV cache (%d tokens) fit in %s available",
-                                    human_bytes(f.file_bytes).c_str(), human_bytes(kv).c_str(), ctx,
-                                    human_bytes(avail).c_str()));
+            if (on_gpu > 0)
+                p.reasons.push_back(fmt("model mapped: of the %s file, %s goes to VRAM and the CPU's %s fits in %s "
+                                        "available (context %d)", human_bytes(f.file_bytes).c_str(),
+                                        human_bytes(on_gpu).c_str(), human_bytes(host).c_str(),
+                                        human_bytes(avail).c_str(), ctx));
+            else
+                p.reasons.push_back(fmt("whole model in RAM: %s file + %s KV cache (%d tokens) fit in %s available",
+                                        human_bytes(f.file_bytes).c_str(), human_bytes(kv).c_str(), ctx,
+                                        human_bytes(avail).c_str()));
             placed = true;
             break;
         }
