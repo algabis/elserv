@@ -250,6 +250,17 @@ static MachineProfile machine_profile(const std::string& model, bool verbose) {
     return m;
 }
 
+// What decides, per prefill step, whether experts missing from VRAM are copied to the GPU or
+// run on the CPU (gpu_cache.h): this machine's measured link, RAM and kernel rates.
+static StreamRates stream_rates(const MachineProfile& m, const std::string& expert_dtype) {
+    StreamRates r;
+    if (m.primary_gpu >= 0) r.h2d_bps = m.gpus[m.primary_gpu].h2d_gbs * 1e9;
+    for (double g : m.ram_gbs) r.ram_bps = std::max(r.ram_bps, g * 1e9);
+    for (const KernelPoint& k : m.kernels)
+        if (dtype_name(k.dtype) == expert_dtype) r.cpu_macs = std::max(r.cpu_macs, k.gmacs * 1e9);
+    return r;
+}
+
 static void describe_tuned_threads(Plan& p) {
     for (auto& r : p.reasons)
         if (r.rfind("decode on", 0) == 0) {
@@ -485,8 +496,10 @@ int main(int argc, char** argv) {
     const bool planning = !no_plan && tokens_s.empty();
     if (planning) {
         const Footprint fp = Model::footprint(model);
-        plan = plan_for(machine_profile(model, true), fp, false);
+        const MachineProfile mp = machine_profile(model, true);
+        plan = plan_for(mp, fp, false);
         apply_plan(plan, opt, user_threads, user_tp, user_mode, user_mem, user_ctx);
+        opt.stream_rates = stream_rates(mp, fp.expert_dtype);
         diag::log("plan", "%s", plan.to_json().c_str());
     }
     diag::snapshot("start");

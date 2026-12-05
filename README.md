@@ -105,16 +105,24 @@ timers cost two clock reads per op, under 0.1% of a decode step.
    **adaptive expert cache** ([src/core/gpu_cache.h](src/core/gpu_cache.h)) that follows what the
    router picks, so with 69% of experts resident ~96% of expert work runs on the GPU (a fixed
    set, as `--n-cpu-moe`/`--fit` place them, serves 69%). Routing runs on the GPU; the CPU
-   computes only the cache misses, and a decode step is one CUDA graph. Laptop RTX 5050 8 GB,
-   same context: **decode 78 / 73 tok/s (short / 947-token prompt) vs llama.cpp `--fit` 57 /
-   60** ([results](docs/results/minicpm5-laptop-gpu-cache-2026-12-05.md)). Prefill is still
-   ~150 tok/s against llama.cpp's 773 on long prompts.
-   A model 2.6× the size of VRAM, Qwen3.6-35B-A3B (20.8 GB): decode **45 / 47 tok/s vs
-   llama.cpp `--fit` 30 / 37** (1.51× / 1.29×), first token 2.7 s after launch vs 23 s; prefill
-   85 vs 245 tok/s ([results](docs/results/qwen36-laptop-gpu-2026-12-05.md)). There each layer
-   waits on the CPU's cache misses, so the next step is a faster CPU path for a few experts per
-   layer. Then prefill on the GPU in large batches (streaming the non-resident experts over
-   PCIe), then Vulkan and Metal behind `src/core/gpu.h`.
+   computes only the cache misses, and a decode step is one CUDA graph. For prefill, the
+   experts the cache lacks are **streamed** to the GPU through a small VRAM ring while it
+   computes, with tiled int8 tensor-core kernels; the step's scratch is borrowed from the cache
+   and given back. Whether to stream, the ring size and the step size all follow from the
+   probed PCIe, RAM and CPU rates and the model's shape
+   ([design and parameters](docs/expert-streaming.md)).
+   Laptop RTX 5050 8 GB vs llama.cpp `--fit`, same context, 24 / 947 / 3128-token prompts:
+
+   | | prefill tok/s | decode tok/s |
+   |---|---|---|
+   | MiniCPM5-15B-A2.5B, elserv | **140 / 1140 / 1022** | **74.0 / 70.5 / 60.7** |
+   | MiniCPM5-15B-A2.5B, llama.cpp | 64 / 764 / 991 | 55.0 / 59.8 / 55.5 |
+   | Qwen3.6-35B-A3B (2.6× VRAM), elserv | **56 / 530 / 595** | **48.6 / 48.2 / 45.3** |
+   | Qwen3.6-35B-A3B, llama.cpp | 31 / 245 / 309 | 30.8 / 36.6 / 38.9 |
+
+   ([MiniCPM5](docs/results/minicpm5-laptop-gpu-stream-2026-12-05.md),
+   [Qwen3.6](docs/results/qwen36-laptop-gpu-stream-2026-12-05.md); before streaming, prefill
+   was 152 and 87 tok/s.) Next: Vulkan and Metal behind `src/core/gpu.h`.
 4. **Model-aware compression.** 8-bit trunk, router kept at full precision, routed experts at
    4 bits with expert-balanced calibration, GPTQ-style rounding and a Hadamard rotation, plus
    per-expert bit allocation by usage and sensitivity.

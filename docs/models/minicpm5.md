@@ -85,3 +85,17 @@ Findings that drive the roadmap:
 * Prefill is the main gap with llama.cpp (no batched expert GEMM yet).
 * Cache simulation on a real 200-token trace: LRU gets 0% hits below 512 slots, LFU 10–31%,
   Belady 15–50%; all converge to ~88–95% from 2,048 slots (3.6 GB).
+
+## Results with a GPU (laptop RTX 5050 8 GB, 2026-12-05)
+
+Against llama.cpp `--fit` at the same context, 24 / 947 / 3128-token prompts
+([table](../results/minicpm5-laptop-gpu-stream-2026-12-05.md)): prefill **140 / 1140 / 1022
+tok/s vs 64 / 764 / 991**, decode **74.0 / 70.5 / 60.7 vs 55.0 / 59.8 / 55.5**. 5.9 GB of the
+9.18 GB file sits in VRAM: the trunk and ~2,950 of the 4,320 routed experts, chosen by an adaptive
+cache; prefill streams the rest ([design](../expert-streaming.md)).
+
+Open: decode after a long streamed prefill is 0–4% slower than after the earlier CPU-miss
+prefill, depending on the prompt (the two produce different text, so routing differs: the GPU
+serves 95.9% vs 97.9% of decode's expert work after the 947-token prompt, 94.1% vs 94.3% after
+the 3128-token one). Letting the cache also replace low-scoring residents from scores every
+step did not change it, so it is not the cache's admission rate.

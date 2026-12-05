@@ -132,36 +132,73 @@ void Model::gpu_load() {
     g_kv_bytes_ = 4.0 * kvn;
     const double before = gpu::vram_used_by_us();
     auto f = [&](size_t n) { return (float*)dalloc(n * sizeof(float)); };
-    g_h_ = f((size_t)T * Hd); g_xn_ = f((size_t)T * Hd); g_qg_ = f((size_t)T * 2 * nh * D);
-    g_kb_ = f((size_t)T * kvh * D); g_vb_ = f((size_t)T * kvh * D); g_att_ = f((size_t)T * nh * D);
-    g_g_ = f((size_t)T * maxI); g_u_ = f((size_t)T * maxI); g_hh_ = f((size_t)T * maxI);
-    g_mo_ = f((size_t)T * Hd); g_rlog_ = f((size_t)T * E); g_logits_ = f((size_t)T * g.vocab);
-    g_cs_ = f((size_t)T * D / 2); g_sn_ = f((size_t)T * D / 2);
-    g_eg_ = f((size_t)A * 2 * MI); g_eh_ = f((size_t)A * MI); g_ey_ = f((size_t)A * Hd);
-    g_ids_ = (int*)dalloc((size_t)A * sizeof(int));
-    g_xq_ = dalloc(gpu::q8_bytes(T, Hd));
-    g_hq_ = dalloc(gpu::q8_bytes(T, maxI));
+    // Buffers that grow with the step's tokens live in the arena: own memory for up to Tmax_
+    // tokens (decode, short prompts, prefill with misses on the CPU), memory borrowed per call
+    // for streamed prefill steps of up to Tbig_ (forward_gpu).
+    const int MK = K;  // per token: K (token, expert) items
+    arena_.add(g_h_, Hd); arena_.add(g_xn_, Hd); arena_.add(g_qg_, 2 * nh * D);
+    arena_.add(g_kb_, kvh * D); arena_.add(g_vb_, kvh * D); arena_.add(g_att_, nh * D);
+    arena_.add(g_g_, maxI); arena_.add(g_u_, maxI); arena_.add(g_hh_, maxI);
+    arena_.add(g_rlog_, E); arena_.add(g_cs_, D / 2); arena_.add(g_sn_, D / 2);
+    arena_.add(g_eg_, (size_t)MK * 2 * MI); arena_.add(g_eh_, (size_t)MK * MI); arena_.add(g_ey_, (size_t)MK * Hd);
+    arena_.add(g_ids_, MK); arena_.add(g_w_, MK);
+    arena_.add_raw(g_xq_, gpu::q8_bytes(1, Hd)); arena_.add_raw(g_hq_, gpu::q8_bytes(1, maxI));
+    if (!arena_.own(T)) die("out of VRAM allocating the GPU scratch");
+    g_logits_ = f((size_t)kHeadRows * g.vocab);
     g_aq_ = dalloc(gpu::q8_bytes(1, nh * D));
     g_qkv_ = f((size_t)qgw0 + 2 * kvh * D);
-    g_w_ = f((size_t)A);
     const int n_moe = (int)moe_layers(), nkeys = n_moe * E;
     g_table_ = (const void**)dalloc((size_t)nkeys * sizeof(void*));
     g_scratch_bytes_ = gpu::vram_used_by_us() - before;
-    p_xn_ = (float*)gpu::host_alloc((size_t)T * Hd * 4);
-    p_logits_ = (float*)gpu::host_alloc((size_t)T * g.vocab * 4);
-    p_rope_ = (float*)gpu::host_alloc((size_t)T * D * 4);
+    const int TB = std::max(T, Tbig_), AB = TB * K;
+    lid_stride_ = AB;
+    p_xn_ = (float*)gpu::host_alloc((size_t)TB * Hd * 4);
+    p_logits_ = (float*)gpu::host_alloc((size_t)kHeadRows * g.vocab * 4);
+    p_rope_ = (float*)gpu::host_alloc((size_t)TB * D * 4);
     p_table_ = (const void**)gpu::host_alloc((size_t)nkeys * sizeof(void*));
     p_lxn_ = (float*)gpu::host_alloc_mapped((size_t)n_moe * T * Hd * 4);
-    p_lids_ = (int*)gpu::host_alloc_mapped((size_t)n_moe * A * 4);
-    p_lw_ = (float*)gpu::host_alloc_mapped((size_t)n_moe * A * 4);
+    p_lids_ = (int*)gpu::host_alloc_mapped((size_t)n_moe * AB * 4);
+    p_lw_ = (float*)gpu::host_alloc_mapped((size_t)n_moe * AB * 4);
     m_mo_ = (float*)gpu::host_alloc_mapped((size_t)n_moe * T * Hd * 4);
     m_flags_ = (uint32_t*)gpu::host_alloc_mapped((size_t)3 * n_moe * 4);
     memset(m_flags_, 0, (size_t)3 * n_moe * 4);
     moe_layer_.assign(n_moe, 0);
     for (int l = 0; l < g.layers; l++)
         if (g.moe[l]) moe_layer_[L_[l].moe_idx] = l;
-    gpu::reserve_scratch(std::max({(size_t)A * 2 * MI, (size_t)T * maxI, (size_t)T * g.vocab, (size_t)T * qgw0}), nh, D);
+    gpu::reserve_scratch(std::max({(size_t)AB * 2 * MI, (size_t)TB * maxI, (size_t)TB * Hd, (size_t)TB * qgw0}), nh, D);
+    gpu::reserve_moe_scratch(AB, E);
     gpu::sync();
+
+    GpuExpertCache::Source src;
+    src.map = mmap_mode_ ? map_ : nullptr;
+    src.file = &file_;
+    src.off0 = expert_off_;
+    src.stride = expert_stride_;
+    src.bytes = expert_bytes_;
+    const bool gpu_experts_ok = dtype_quantized(expert_t_);  // the GPU expert kernels read q8_0/q4_0 only
+
+    // Streaming ring for prefill, if VRAM cannot hold every expert (gpu_cache.h)
+    const char* se = getenv("ELSERV_GPU_STREAM");  // diagnostics: 0 runs prefill misses on the CPU
+    if (gpu_experts_ok && (!se || atoi(se) != 0)) {
+        const double all = (double)nkeys * expert_stride_;
+        if (all > gpu::vram_free() - opt_.gpu_reserve || (opt_.gpu_experts >= 0 && opt_.gpu_experts < nkeys)) {
+            const StreamRing ring = stream_ring(opt_.stream_rates.h2d_bps, (double)expert_bytes_, E);
+            gstream_ = std::make_unique<GpuExpertStream>(src, E, n_moe, ring.parts, ring.slots);
+            if (!gstream_->ok()) {
+                diag::log("gpu", "no memory for the expert streaming ring: prefill misses run on the CPU");
+                gstream_.reset();
+            }
+        }
+    }
+    // What a streamed prefill call borrows: the arena for Tbig_ tokens, then the ring's parts.
+    // The cache's blocks must hold the largest single buffer (lend() places whole buffers).
+    size_t largest = 0;
+    if (gstream_) {
+        stream_sizes_ = arena_.sizes(Tbig_);
+        for (int p = 0; p < gstream_->parts(); p++) stream_sizes_.push_back(gstream_->part_bytes());
+        for (size_t x : stream_sizes_) largest = std::max(largest, x);
+    }
+    const int unit = std::max<int>(64, (int)((largest + expert_stride_ - 1) / expert_stride_));
 
     // routed experts: as many slots as fit, first filled with the same number per MoE layer;
     // from then on the cache moves experts in and out by use (gpu_cache.h)
@@ -169,7 +206,7 @@ void Model::gpu_load() {
     int n = room > 0 ? (int)std::floor(room / (double)expert_stride_) : 0;
     n = std::min(n, nkeys);
     if (opt_.gpu_experts >= 0) n = std::min(n, opt_.gpu_experts);
-    if (!dtype_quantized(expert_t_)) {  // the GPU expert kernels read q8_0/q4_0 only
+    if (!gpu_experts_ok) {
         diag::log("gpu", "experts are %s: they run on the CPU", dtype_name(expert_t_));
         n = 0;
     }
@@ -179,14 +216,9 @@ void Model::gpu_load() {
         for (int m = 0; m < n_moe; m++)
             if (i < per || (i == per && m < extra)) initial.push_back(m * E + i);
     if (n > 0) {
-        GpuExpertCache::Source src;
-        src.map = mmap_mode_ ? map_ : nullptr;
-        src.file = &file_;
-        src.off0 = expert_off_;
-        src.stride = expert_stride_;
-        src.bytes = expert_bytes_;
-        gcache_ = std::make_unique<GpuExpertCache>(nkeys, src);
-        gcache_->fill(n, initial, opt_.gpu_reserve);
+        gcache_ = std::make_unique<GpuExpertCache>(
+            nkeys, src, cache_uploads_in_flight(opt_.stream_rates.h2d_bps, (double)expert_bytes_));
+        gcache_->fill(n, initial, opt_.gpu_reserve, unit);
     }
     const int g_expert_count = gcache_ ? gcache_->resident() : 0;
     g_expert_bytes_ = gcache_ ? (double)gcache_->slots() * expert_stride_ : 0;
@@ -218,7 +250,7 @@ void Model::rope_tables(int T, int pos) {
 // run the experts the GPU does not have, hand the sum back. Returns false if not ready yet.
 bool Model::gpu_service(int m, uint32_t seq, int T, bool block) {
     const Config& g = cfg_;
-    const int Hd = g.hidden, K = g.topk, E = g.n_experts, A = Tmax_ * K;
+    const int Hd = g.hidden, K = g.topk, E = g.n_experts, A = lid_stride_;
     const int n_moe = (int)moe_layer_.size();
     volatile uint32_t* ready = m_flags_ + m;
     volatile uint32_t* done = m_flags_ + n_moe + m;
@@ -260,13 +292,38 @@ bool Model::gpu_service(int m, uint32_t seq, int T, bool block) {
     return true;
 }
 
+bool Model::gpu_stream_step(int T) const {
+    if (!gstream_ || T < 2) return false;
+    const Config& g = cfg_;
+    return prefer_streaming(T, g.topk, g.n_experts, (double)expert_bytes_, 3.0 * g.hidden * g.moe_inter,
+                            opt_.stream_rates);
+}
+
 void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool all_logits) {
     const Config& g = cfg_;
     const int Hd = g.hidden, D = g.head_dim, nh = g.heads, kvh = g.kv_heads, E = g.n_experts, K = g.topk;
     const int MI = g.moe_inter, qgw = 2 * nh * D, kvw = kvh * D, shI = g.moe_inter * g.n_shared;
-    const int n_moe = (int)moe_layer_.size(), nkeys = n_moe * E, A = Tmax_ * K;
-    for (int c0 = 0; c0 < n; c0 += Tmax_) {
-        const int T = std::min(Tmax_, n - c0), p0 = pos + c0;
+    const int n_moe = (int)moe_layer_.size(), nkeys = n_moe * E, A = lid_stride_;
+    // A prompt long enough to stream borrows memory for the large steps' scratch and the ring
+    // (from free VRAM or from the expert cache) for the length of this call.
+    bool big = false;
+    if (gstream_ && n > 1 && gpu_stream_step(std::min(n, Tbig_))) {
+        ELSERV_TIMED("op.gpu.step_memory", 0);
+        const std::vector<uint8_t*> mem = step_mem_.acquire(stream_sizes_, gcache_.get(), opt_.gpu_reserve);
+        if (!mem.empty()) {
+            big = true;
+            arena_.place(mem.data());
+            stream_ring_.assign(mem.end() - gstream_->parts(), mem.end());
+        } else {
+            diag::log("gpu", "no memory to borrow for a streamed prefill: misses run on the CPU");
+        }
+    }
+    for (int c0 = 0, T = 0; c0 < n; c0 += T) {
+        const int rem = n - c0;
+        // streamed steps take up to Tbig_ tokens; steps with CPU work up to Tmax_
+        const bool streamed = big && gpu_stream_step(std::min(rem, Tbig_));  // every routed expert on the GPU
+        T = streamed ? std::min(rem, Tbig_) : std::min(rem, Tmax_);
+        const int p0 = pos + c0;
         pool_->set_active(T > 1 ? tp_ : td_);
         diag::set_phase(T > 1 ? diag::PREFILL : diag::DECODE);
         diag::add_tokens(diag::phase(), (uint64_t)T);
@@ -279,6 +336,10 @@ void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool a
             for (int k = 0; k < nkeys; k++) p_table_[k] = gcache_ ? gcache_->get(k) : nullptr;
             gpu::label("embed");
             gpu::h2d(g_table_, p_table_, (size_t)nkeys * sizeof(void*));
+            if (streamed) {
+                gstream_->begin_step(stream_ring_, n_moe, E, [&](int key) { return p_table_[key] == nullptr; });
+                gstream_->pump(-1, *pool_);  // the first groups' copies start now
+            }
             for (int t = 0; t < T; t++) embed(tokens[c0 + t], p_xn_ + (size_t)t * Hd);
             gpu::h2d(g_h_, p_xn_, (size_t)T * Hd * 4);
             rope_tables(T, p0);
@@ -337,8 +398,10 @@ void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool a
                 gpu::label("router");
                 gpu::matvec(DType::F32, G.router, E, Hd, g_xn_, Hd, T, g_rlog_, E);
                 // routing, and what the host needs for the misses, straight into host memory
+                // (a streamed step has no CPU part: the routing is published for the cache's
+                // bookkeeping only, without x)
                 gpu::RoutePublish pub{p_lids_ + (size_t)m * A, p_lw_ + (size_t)m * A, p_lxn_ + (size_t)m * Tmax_ * Hd,
-                                      g_xn_, Hd, m_flags_ + m, seq};
+                                      g_xn_, streamed ? 0 : Hd, m_flags_ + m, seq};
                 gpu::moe_route(g_rlog_, G.bias, T, E, K, g.n_group, g.topk_group, g.norm_topk, g.routed_scale, g_ids_,
                                g_w_, &pub);
                 gpu::label("shared");
@@ -353,6 +416,12 @@ void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool a
                     gpu::matvec(y.sh_down.t, G.sh_down, Hd, shI, g_hh_, shI, T, g_h_, Hd, true);
                 }
                 gpu::label("experts");
+                if (streamed) {  // every expert on the GPU, the missing ones copied in (gpu_cache.h)
+                    const GpuExpertStream::Moe mo{expert_t_, g_ids_, g_w_, T, K, g_xn_, Hd, MI, expert_gu_bytes_,
+                                                  g_eg_, g_eh_, g_ey_};
+                    gstream_->queue_layer(m, gcache_ ? g_table_ : nullptr, m * E, mo, g_h_, *pool_);
+                    continue;
+                }
                 if (gcache_) gpu::moe_experts(expert_t_, g_table_, m * E, g_ids_, g_w_, T, K, g_xn_, dq ? g_xq_ : nullptr, Hd, MI,
                                  expert_gu_bytes_, g_eg_, g_eh_, g_ey_, nullptr);
                 // h += GPU experts' sum, then (once the host has it) the CPU's part
@@ -372,19 +441,23 @@ void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool a
         };
         const int tfirst = all_logits ? 0 : T - 1;
         const bool head = all_logits || c0 + T == n;
-        auto queue_head = [&] {
-        if (head) {
+        // The output head for rows r0..r0+nr-1 of the chunk (nr <= kHeadRows) into p_logits_.
+        auto queue_head_rows = [&](int r0, int nr) {
             gpu::label("head");
-            const int nt = T - tfirst;
-            gpu::rmsnorm(g_h_ + (size_t)tfirst * Hd, g_final_norm_, g_xn_, nt, Hd, g.eps);
-            gpu::matvec(head_.t, g_head_, g.vocab, Hd, g_xn_, Hd, nt, g_logits_, g.vocab);
-            gpu::d2h(p_logits_, g_logits_, (size_t)nt * g.vocab * 4);
+            gpu::rmsnorm(g_h_ + (size_t)r0 * Hd, g_final_norm_, g_xn_, nr, Hd, g.eps);
+            gpu::matvec(head_.t, g_head_, g.vocab, Hd, g_xn_, Hd, nr, g_logits_, g.vocab);
+            gpu::d2h(p_logits_, g_logits_, (size_t)nr * g.vocab * 4);
             gpu::flush();
-        }
+        };
+        // Every row's logits (tests) come in slices after the step; otherwise the last row's
+        // come with the step.
+        const bool sliced = head && T - tfirst > 1;
+        auto queue_head = [&] {
+            if (head && !sliced) queue_head_rows(T - 1, 1);
         };
         // One token: the whole step is a graph captured on first use and replayed (one launch
         // instead of ~600), so the host is free to serve each layer as soon as it is routed.
-        if (T == 1 && head && g_graphs_ && !gpu::profiling()) {
+        if (T == 1 && head && g_graphs_ && !gpu::profiling() && !big) {  // the graph holds the own scratch's addresses
             ELSERV_TIMED("op.gpu.queue", 0);
             gpu::set_step(p0, seq);
             if (!g_graph_) {
@@ -397,25 +470,41 @@ void Model::forward_gpu(const int* tokens, int n, int pos, float* logits, bool a
             gpu::graph_launch(g_graph_);
             gpu::flush();
         } else {
-            queue_layers(true);
+            queue_layers(!streamed);
             queue_head();
         }
-        while (served < n_moe) gpu_service(served++, seq, T, true);
+        if (!streamed)
+            while (served < n_moe) gpu_service(served++, seq, T, true);
         {
             ELSERV_TIMED("op.gpu.wait", 0);
             gpu::sync();
         }
+        if (streamed)
+            rs_.gpu_expert_runs += account_streamed_step(gcache_.get(), opt_.gpu_adaptive, p_lids_, lid_stride_, n_moe,
+                                                         E, T, K, p_table_, pending_admit_);
         if (head) {
             ELSERV_TIMED("op.head", head_.bytes());
-            const int nt = T - tfirst;
             float* dst = all_logits ? logits + (size_t)c0 * g.vocab : logits;
-            memcpy(dst, p_logits_, (size_t)nt * g.vocab * 4);
+            if (!sliced) {
+                memcpy(dst, p_logits_, (size_t)g.vocab * 4);
+            } else {
+                for (int r0 = tfirst; r0 < T; r0 += kHeadRows) {
+                    const int nr = std::min(kHeadRows, T - r0);
+                    queue_head_rows(r0, nr);
+                    gpu::sync();
+                    memcpy(dst + (size_t)(r0 - tfirst) * g.vocab, p_logits_, (size_t)nr * g.vocab * 4);
+                }
+            }
         }
         if (gcache_ && !pending_admit_.empty()) {
             ELSERV_TIMED("op.gpu.cache_admit", 0);
             gcache_->admit(pending_admit_.data(), (int)pending_admit_.size());
             pending_admit_.clear();
         }
+    }
+    if (big) {  // the steps are done (synced): the scratch goes back to the cache
+        arena_.use_own();
+        step_mem_.release();
     }
 }
 

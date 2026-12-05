@@ -38,8 +38,11 @@ void flush() {}
 void upload_side(void*, const void*, size_t, Event*, Event*) { none(); }
 bool query(Event*) { return true; }
 void sync_side() {}
+void stream_wait(Event*) { none(); }
+void moe_combine(const float*, const float*, const int*, const void* const*, int, int, int, int, float*) { none(); }
 void profile(bool) {}
 void reserve_scratch(size_t, int, int) {}
+void reserve_moe_scratch(int, int) {}
 struct Graph {};
 void set_step(int, uint32_t) { none(); }
 void capture_begin() { none(); }

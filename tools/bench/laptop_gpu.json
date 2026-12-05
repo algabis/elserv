@@ -3,7 +3,8 @@
   "n_predict": 128,
   "prompts": {
     "short": "prompt_short.txt",
-    "long": "prompt_long.txt"
+    "long": "prompt_long.txt",
+    "4k": "prompt_4k.txt"
   },
   "engines": [
     {

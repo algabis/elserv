@@ -1,0 +1,144 @@
+Below are three project documents, followed by a question.
+
+=== Document 1: field notes ===
+Field notes from a small team that maintains the water system of a hill town.
+
+The town sits on three terraces cut into a limestone slope, and every drop of water it uses arrives from a spring two kilometres above the highest street. The spring feeds a settling basin, the basin feeds a slow sand filter, and the filter feeds two storage tanks that hold enough for about a day and a half. From the tanks, gravity does the rest: a trunk main runs down the slope, and branch lines peel off along each terrace. There are no pumps anywhere in the system, which is the main reason it has worked for ninety years with a maintenance crew of four.
+
+The slow sand filter is the part visitors find least impressive and engineers find most interesting. It is a concrete box a little larger than a tennis court, filled with a metre of fine sand over a bed of gravel. Water trickles down through the sand at roughly the speed of a slow walk measured in centimetres per hour. Within a few weeks of a fresh start, a thin biological layer forms on the surface of the sand. That layer, not the sand itself, does most of the cleaning: it traps particles and hosts the microorganisms that break down organic matter and consume a large share of the bacteria in the raw water. When the layer grows too thick, flow drops, and the crew drains the box and scrapes off the top two centimetres by hand. They do this about four times a year, in rotation, so that one half of the filter is always running while the other half recovers.
+
+Most of the crew's real work happens in the pipes. The trunk main is cast iron, laid in sections in the nineteen thirties, and it has a habit of developing small leaks at the joints after cold winters. Finding a leak in a buried pipe on a steep slope is slow. The crew walks the line at night, when demand is lowest, and listens at each valve box with a long steel rod held against the fitting and pressed to the ear. A steady hiss means water escaping under pressure nearby. They mark the spot, return in daylight, and dig. Over the years they have learned that leaks cluster where the pipe crosses old field walls, because the walls settle differently from the soil around them and put a slight bend in the line.
+
+Pressure is the other constant concern. Because the system runs on gravity alone, the lowest terrace sees nearly three times the pressure of the highest one. Too little pressure at the top means taps that dribble during the morning rush; too much at the bottom means burst fittings and wasted water. The original designers solved this with break-pressure tanks: small open tanks on each terrace that the water enters and leaves, resetting its pressure to zero before it continues downhill. The crew keeps those tanks clean, checks their float valves every month, and replaces the valves every few years, because a stuck float either starves a terrace or floods a street.
+
+Records matter more than anyone expected. The crew keeps a paper ledger for every valve, every repair and every flow reading, and has done so since the system was built. When a branch line began losing pressure two summers ago, the ledger showed that the same section had been repaired with a different pipe diameter in the nineteen sixties, a detail nobody alive remembered. The narrower section was choking flow at peak demand. Replacing forty metres of pipe fixed a problem that had been blamed for months on the spring running low.
+
+The spring itself is watched closely. Its flow rises after the autumn rains and falls through late summer, and in dry years it drops to about half of its spring peak. The storage tanks smooth out daily swings, but they cannot cover a long drought, so the town has an agreement: when the tanks fall below a marked line for three days running, outdoor watering stops and the crew starts reading the household meters weekly instead of monthly. In the worst year on record, these two measures alone cut demand by a quarter, and the tanks never ran dry.
+
+Asked what they would change if they could start over, the crew gives the same answer every time. They would keep the gravity design, the sand filter and the break-pressure tanks, because those parts are simple enough to repair with hand tools and spare parts from the hardware store in the valley. They would replace the cast iron with modern pipe in the sections that cross field walls, and they would add a second line from the spring, so that a single blockage could never cut off the whole town. Everything else, they say, has earned its place by working quietly for a very long time.
+
+=== Document 2: adding a model ===
+# Adding a model
+
+elserv is built for one model at a time. Each supported model is an *adapter*: a forward pass,
+a converter and a test suite written for that exact architecture, on top of a shared core.
+Being specific is the point: every tensor shape, expert size and memory figure is known in
+advance, so placement, precision and scheduling can be planned exactly instead of guessed.
+
+Each new model lands as its own commit (or PR) that adds:
+
+| path | what |
+|---|---|
+| `src/models/<name>/` | config validation, weight binding and the forward pass |
+| `tools/<name>/convert.py` | Hugging Face checkpoint → one packed file, each expert one aligned block |
+| `tools/<name>/make_reference.py` | small random-weight checkpoint from the official Transformers class |
+| `tests/<name>/run_tests.sh` | logits vs Transformers, quantized paths, determinism |
+| `docs/models/<name>.md` | architecture notes, pinned revision, measured quality and speed |
+
+Build a given adapter with `make MODEL=<name>` or `cmake -DELSERV_MODEL=<name>`.
+
+## What belongs in the core (`src/core/`)
+
+Anything a second model would reuse unchanged: quantized kernels, the thread pool, the expert
+store (streaming, caching, prefetch), the BPE tokenizer, sampling, JSON. When an adapter needs a
+new capability (a new quantization format, a new attention variant), add it to the core if it is
+generic, to the adapter if it is not.
+
+## Acceptance bar for a model
+
+1. Converter refuses configs it does not understand instead of guessing.
+2. f32 logits match Transformers to ~1e-5 on the small reference model.
+3. Tokenizer matches Hugging Face on the parity suite, including the real `tokenizer.json`.
+4. Output is byte-identical across thread counts, memory budgets and modes.
+5. Real-weight run: top-1 and KL vs the bf16 reference, recorded in `docs/models/<name>.md`
+   next to llama.cpp at the same file size.
+
+=== Document 3: MiniCPM5 notes ===
+# MiniCPM5-15B-A2.5B adapter
+
+* Model: [openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)
+  (15B total, 2.5B active, MoE). Weights are not included; they keep the model's own license.
+* Pinned revision used for validation: `7fb38b9e63b56bf2bf9558a961bccca65fc2d2b6`
+* Code: `src/models/minicpm5/`, `tools/minicpm5/`, `tests/minicpm5/`
+* Pack format: one `.mc5` file (magic `MC5PACK1`), tokenizer embedded.
+
+```console
+$ python3 tools/minicpm5/convert.py MiniCPM5-15B-A2.5B minicpm5-q4.mc5 --experts q4_0 --trunk q8_0
+$ make
+$ ./build/elserv -m minicpm5-q4.mc5 -p "Explain gated attention in two sentences."
+$ ./build/elserv -m minicpm5-q4.mc5 --mem 2G -i          # chat, experts streamed under a 2 GB budget
+```
+
+## Architecture as implemented
+
+From `transformers/models/minicpm5_moe` (v5.25):
+
+* **Shape**: 28 layers, hidden 2048, vocab 130,560. Layer 0 is a dense 8192-wide SiLU-GLU MLP;
+  layers 1–27 are MoE with 160 routed experts (top-16) plus 1 shared expert (512 wide).
+* **Gated attention**: `q_proj` emits `[q(128) | gate(128)]` interleaved per head; the attention
+  output is multiplied by `sigmoid(gate)` before `o_proj`. GQA 32:2, head dim 128,
+  RoPE θ = 5e6 (rotate-half), no QK-norm.
+* **Router**: sigmoid in fp32; experts are *chosen* by `sigmoid + e_score_correction_bias` but
+  *weighted* by the unbiased sigmoid, renormalized, × 3.66 (`routed_scaling_factor`).
+* **Tokenizer**: byte-level BPE with a two-stage pre-tokenizer (`\p{N}{1,3}`, then a GPT-4-style
+  regex). The loader refuses a `tokenizer.json` whose pre-tokenizer differs.
+* **Chat**: ChatML with a `<think>` block opened by default; `--no-think` inserts the empty block
+  exactly as the template does. Stops on `</s>` (1), id 130073, or `<|im_end|>`.
+
+## Where the bytes are
+
+| component | params | Q8_0 | Q4_0 | residency today |
+|---|---:|---:|---:|---|
+| routed experts (27 layers × 160) | 13.6 B | 14.4 GB | 7.65 GB (1.77 MB each) | streamed + cached |
+| attention (q-gate, k, v, o) | 0.73 B | 0.78 GB | 0.41 GB | resident |
+| lm_head | 0.27 B | 0.28 GB | 0.15 GB | resident |
+| embedding | 0.27 B | 0.28 GB | 0.15 GB | on disk, one row per token |
+| dense layer 0 + shared experts + routers | 0.15 B | 0.16 GB | 0.09 GB | resident |
+| KV cache (2 KV heads, f16) | | 28 KB/token | | 117 MB at 4K context |
+
+Each decoded token uses 16 × 27 = 432 routed experts (765 MB at Q4) plus the trunk.
+
+## Results on the real weights (Kaggle CPU, 2026-12-04)
+
+Machine: 4 vCPU Intel Xeon @ 2.20 GHz (2 cores with hyper-threading, AVX2, no AVX-512),
+32 GB RAM. Full log: [`docs/results/minicpm5-kaggle-realweights-2026-12-04.log`](../results/minicpm5-kaggle-realweights-2026-12-04.log).
+
+**Quality**: top-1 agreement and mean KL divergence against the Transformers bf16 reference,
+2,536 positions (24 short prompts + one 1,500-token prompt). Tokenizer: 25/25 prompts identical.
+
+| build | file | top-1 | KL mean |
+|---|---:|---:|---:|
+| elserv bf16 (f32 KV) | 30.0 GB | **99.84%** | 3.5e-4 |
+| llama.cpp BF16 | 30.0 GB | 98.97% | 2.6e-3 |
+| elserv q8_0 | 16.0 GB | 97.40% | 7.4e-3 |
+| llama.cpp Q8_0 | 16.0 GB | 97.75% | 7.4e-3 |
+| elserv q4_0 experts + q8_0 trunk | 9.18 GB | **93.10%** | 3.3e-2 |
+| llama.cpp Q4_K_M | 9.11 GB | 92.31% | 4.6e-2 |
+| elserv q4_0 experts + q4_0 trunk | 8.48 GB | 82.02% | 0.24 |
+
+The trunk (attention, router, shared expert, embeddings, lm_head) must stay at 8 bits: at
+4 bits it costs 11 points of top-1 to save 0.7 GB.
+
+**Speed**: 4 threads, 32 decode tokens, 1,024 context.
+
+| build / mode | decode tok/s | prefill tok/s | peak RSS |
+|---|---:|---:|---:|
+| llama.cpp Q4_K_M | 2.96 | 17.4 | |
+| llama.cpp Q8_0 | **6.89** | 13.8 | |
+| elserv q4+q8 trunk, mmap | 5.93 | 9.9 | 7.0 GB |
+| elserv q4 all, mmap | 6.72 | 9.1 | 6.4 GB |
+| elserv q4 all, mmap, `--prefetch-depth 0` | **7.73** | 9.4 | 6.4 GB |
+| elserv q4 all, stream `--mem 6G` | 6.15 | | 6.0 GB |
+| elserv q4 all, stream `--mem 4G` | 4.84 | | 4.0 GB |
+| elserv q4 all, stream `--mem 1.2G` | 2.52 | | **1.23 GB** |
+
+Findings that drive the roadmap:
+
+* This CPU is compute-bound, not bandwidth-bound: llama.cpp's Q8_0 decodes 2.3× faster than its
+  Q4_K_M. The best format depends on the machine, so it must be measured, not assumed.
+* Router lookahead recall on real text is 69%. It pays when experts stream from disk but costs
+  10–15% when everything is resident; it should switch itself off there.
+* Prefill is the main gap with llama.cpp (no batched expert GEMM yet).
+* Cache simulation on a real 200
+
+Question: for each document, give its main point in two sentences, then say which of them would help a new engineer most and why.

@@ -55,5 +55,10 @@ against the bf16 model is still to do.
 
 ## Results
 
-[Laptop RTX 5050 8 GB vs llama.cpp](../results/qwen36-laptop-gpu-2026-12-05.md): decode 45–47 tok/s
-vs llama.cpp `--fit` 30.0 (short prompt) and 36.7 (long): 1.51× and 1.29×. Prefill 85 vs 245 tok/s.
+[Laptop RTX 5050 8 GB vs llama.cpp `--fit`](../results/qwen36-laptop-gpu-stream-2026-12-05.md),
+24 / 955 / 3326-token prompts: prefill **56 / 530 / 595 tok/s vs 31 / 245 / 309**, decode
+**48.6 / 48.2 / 45.3 vs 30.8 / 36.6 / 38.9** (1.58× / 1.32× / 1.17×). Prefill streams the
+experts the VRAM cache lacks ([how](../expert-streaming.md)); its speed is bound by copying
+them out of RAM, and the 20.8 GB file barely fits in 32 GB, so a prompt right after another
+large program ran reads from disk and is about 2× slower. Earlier, before streaming:
+[decode 45–47, prefill 85](../results/qwen36-laptop-gpu-2026-12-05.md).

@@ -206,7 +206,10 @@ void Model::load(const std::string& path) {
     const int n_moe = (int)ex["layers"].size();
 
     const int D = g.head_dim, Hd = g.hidden, shI = g.moe_inter * g.n_shared;
-    Tmax_ = std::max(1, opt_.prefill_chunk);
+    // Prefill steps: up to Tmax_ tokens when the CPU takes part (small enough to stay in its
+    // caches); up to Tbig_ when a GPU streams every expert it lacks (gpu_cache.h).
+    Tmax_ = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : 64;
+    Tbig_ = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : stream_chunk(g.n_experts, g.topk);
     if (gpu_ && opt_.kv_f32) {
         diag::log("load", "--kv-f32 ignored: the GPU keeps an f16 KV cache");
         opt_.kv_f32 = false;

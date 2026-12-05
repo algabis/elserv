@@ -76,13 +76,14 @@ struct Options {
     int prefetch_depth = 1;     // layers ahead the router predictor looks
     int prefetch_extra = 4;     // speculative candidates beyond top-k
     bool direct_io = true;
-    int prefill_chunk = 64;
+    int prefill_chunk = 0;      // tokens per forward step in prefill (0: 64 on the CPU, auto on a GPU)
     bool verbose = true;
     std::string trace_path;     // append routed (layer, expert) ids per decode step
     std::string gpu = "auto";   // auto: use a GPU if one is available | off
     double gpu_reserve = 512e6; // VRAM left free (other apps, driver, fragmentation)
     int gpu_experts = -1;       // routed experts to keep in VRAM (-1: as many as fit)
     bool gpu_adaptive = true;   // VRAM experts follow the router (false: a fixed set)
+    StreamRates stream_rates;   // measured link, RAM and CPU rates: stream misses or run them on the CPU
 };
 
 struct RunStats {
@@ -150,6 +151,7 @@ class Model {
     // ---- GPU path: trunk, KV cache and the hottest experts in VRAM, other experts on the CPU
     bool gpu_init();
     void gpu_load();
+    static constexpr int kHeadRows = 32;  // output-head rows per pass on the GPU (logits scratch)
     void forward_gpu(const int* tokens, int n, int pos, float* logits, bool all_logits);
     const void* gpu_upload(const Tensor& t);
     bool gpu_upload_cat(std::initializer_list<std::pair<const Tensor*, const void**>> parts);
@@ -216,7 +218,7 @@ class Model {
     const float* g_final_norm_ = nullptr;
     uint16_t *g_kc_ = nullptr, *g_vc_ = nullptr;
     float *g_h_ = nullptr, *g_xn_ = nullptr, *g_qg_ = nullptr, *g_kb_ = nullptr, *g_vb_ = nullptr, *g_att_ = nullptr;
-    float *g_g_ = nullptr, *g_u_ = nullptr, *g_hh_ = nullptr, *g_mo_ = nullptr, *g_rlog_ = nullptr;
+    float *g_g_ = nullptr, *g_u_ = nullptr, *g_hh_ = nullptr, *g_rlog_ = nullptr;
     float *g_logits_ = nullptr, *g_cs_ = nullptr, *g_sn_ = nullptr;
     float *g_eg_ = nullptr, *g_eh_ = nullptr, *g_ey_ = nullptr;  // GPU experts: gate|up, h, y
     void *g_xq_ = nullptr, *g_hq_ = nullptr, *g_aq_ = nullptr;  // 8-bit copies of xn / h for the decode matvecs
@@ -240,6 +242,14 @@ class Model {
     std::vector<int> pending_admit_;  // experts the CPU ran this step: offered to the cache after it
     std::vector<void*> g_allocs_;
     std::unique_ptr<GpuExpertCache> gcache_;  // routed experts in VRAM
+    std::unique_ptr<GpuExpertStream> gstream_;  // prefill: the experts the cache lacks, copied in per step
+    GpuArena arena_;                    // scratch that grows with a step's tokens
+    GpuStepMemory step_mem_;            // borrowed for a streamed prefill call
+    std::vector<size_t> stream_sizes_;  // what it borrows: arena for Tbig_, then the ring's parts
+    std::vector<uint8_t*> stream_ring_;
+    int Tbig_ = 0;                      // tokens per streamed prefill step
+    int lid_stride_ = 0;                // p_lids_/p_lw_ entries per MoE layer
+    bool gpu_stream_step(int T) const;
     double g_trunk_bytes_ = 0, g_kv_bytes_ = 0, g_expert_bytes_ = 0, g_scratch_bytes_ = 0;
 };
 

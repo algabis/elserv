@@ -11,8 +11,10 @@
 //
 // Determinism: every output element comes from one thread group with a fixed reduction
 // order and no atomics, so a run repeats exactly. Results are not bit-identical to the
-// CPU path (activations stay f32 instead of being quantized to 8 bits, and sums are
-// ordered differently); tests compare both against the reference model instead.
+// CPU path (sums are ordered differently, the KV cache is f16, and prefill attention on tensor
+// cores rounds its products to f16); tests compare both against the reference model instead.
+// Activations for quantized weights are quantized to 8 bits per 32 values, as on the CPU.
+// How experts larger than VRAM are cached and streamed: docs/expert-streaming.md.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -70,6 +72,9 @@ void flush();
 void upload_side(void* dst, const void* pinned_src, size_t bytes, Event* after, Event* done);
 bool query(Event* e);
 void sync_side();
+// Hold the main stream until `e` (recorded on any stream, e.g. upload_side's `done`) has passed.
+// The host does not wait. `e` must have been recorded before this call.
+void stream_wait(Event* e);
 
 // Profiling (diagnostics): when on, every operation is timed on the device with events and
 // reported to diag as "gk.<label>.<kernel>" counters (device time and bytes), resolved at the
@@ -82,6 +87,10 @@ void profile(bool on);
 void reserve_scratch(size_t act_values, int heads, int head_dim);
 bool profiling();
 void label(const char* l);
+// Size the scratch moe_experts needs to sort many tokens' (token, expert) items by expert:
+// up to `items` items (tokens x top-k) over `experts` experts per layer. Call once after
+// loading, like reserve_scratch. Every moe_experts call must use exactly `experts` per layer.
+void reserve_moe_scratch(int items, int experts);
 
 // ---- operations (all queued on the stream)
 
@@ -91,6 +100,8 @@ void rmsnorm(const float* x, const float* w, float* y, int T, int n, float eps, 
 
 // Y[t*ldy + r] = sum_c W[r][c] * X[t*ldx + c] for r < rows, t < T. W is in `t`'s packed
 // row format (rows of row_bytes(t, cols)). If accumulate, adds to Y instead.
+// With quantized weights and several vectors (prefill) X is rounded to 8 bits per 32-block,
+// as for one vector, and the product is tiled so each weight is read once per 32 vectors.
 void matvec(DType t, const void* W, int rows, int cols, const float* X, int ldx, int T, float* Y, int ldy,
             bool accumulate = false);
 
@@ -177,12 +188,20 @@ void moe_route_softmax(const float* logits, int ld, int T, int E, int K, int* id
 // token i/K with expert ids[i] at table[base + ids[i]] (gate|up rows 2*MI x Hd, then down
 // rows Hd x MI at +gu_bytes), or nullptr when not resident (skipped: the host computes it).
 // out[t] += sum over resident k, in ascending k, of w[i] * down(silu(gate x) * up x).
+// Many tokens: the items are sorted by expert on the GPU and each resident expert's weights are
+// read once per 32 of its items (needs reserve_moe_scratch).
 // eg, eh, ey: scratch of T*K*2*MI, T*K*MI, T*K*Hd floats.
 // Xq: X's 8-bit copy if the caller has it (else made here). out == nullptr: the weighted sum is
 // left to wait_combine_add.
 void moe_experts(DType t, const void* const* table, int base, const int* ids, const float* w, int T, int K,
                  const float* X, const void* Xq, int Hd, int MI, size_t gu_bytes, float* eg, float* eh, float* ey,
                  float* out);
+
+// out[t] += sum over k (ascending) of w[i] * ey[i] for items i = t*K + k whose table entry
+// table[base + ids[i]] is non-null: the weighted sum moe_experts(out = nullptr) leaves to the
+// caller, once several calls (e.g. one per group of streamed experts) have filled ey.
+void moe_combine(const float* ey, const float* w, const int* ids, const void* const* table, int base, int T, int K,
+                 int Hd, float* out);
 
 // Host <-> GPU hand-off without a round trip through the host's queue. signal() writes v to
 // *flag (host-mapped) once the work queued before it is done. wait_add() holds the stream

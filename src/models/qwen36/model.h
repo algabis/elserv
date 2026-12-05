@@ -88,13 +88,14 @@ struct Options {
     int prefetch_depth = 1;     // layers ahead the router predictor looks
     int prefetch_extra = 4;     // speculative candidates beyond top-k
     bool direct_io = true;
-    int prefill_chunk = 64;
+    int prefill_chunk = 0;      // tokens per forward step in prefill (0: 64 on the CPU, auto on a GPU)
     bool verbose = true;
     std::string trace_path;     // append routed (layer, expert) ids per decode step
     std::string gpu = "auto";   // auto: use a GPU if one is available | off
     double gpu_reserve = 512e6; // VRAM left free (other apps, driver, fragmentation)
     int gpu_experts = -1;       // routed experts to keep in VRAM (-1: as many as fit)
     bool gpu_adaptive = true;   // VRAM experts follow the router (false: a fixed set)
+    StreamRates stream_rates;   // measured link, RAM and CPU rates: stream misses or run them on the CPU
 };
 
 struct RunStats {
@@ -258,6 +259,15 @@ class Model {
     std::vector<int> pending_admit_;  // experts the CPU ran this step: offered to the cache after it
     std::vector<void*> g_allocs_;
     std::unique_ptr<GpuExpertCache> gcache_;  // routed experts in VRAM
+    std::unique_ptr<GpuExpertStream> gstream_;  // prefill: the experts the cache lacks, copied in per step
+    GpuArena arena_;                    // scratch that grows with a step's tokens
+    GpuStepMemory step_mem_;            // borrowed for a streamed prefill call
+    std::vector<size_t> stream_sizes_;  // what it borrows: arena for Tbig_, then the ring's parts
+    std::vector<uint8_t*> stream_ring_;
+    int Tbig_ = 0;                      // tokens per streamed prefill step
+    int lid_stride_ = 0;                // p_lids_/p_lw_ entries per MoE layer
+    bool gpu_stream_step(int T) const;
+    static constexpr int kHeadRows = 32;  // output-head rows per pass on the GPU (logits scratch)
     double g_trunk_bytes_ = 0, g_kv_bytes_ = 0, g_expert_bytes_ = 0, g_scratch_bytes_ = 0;
 };
 
